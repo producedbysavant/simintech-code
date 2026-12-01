@@ -93,7 +93,12 @@ class ModelPort:
 
 @dataclass(frozen=True, slots=True)
 class ModelObject:
-    """Объект страницы: блок, субмодель, порт-блок, ячейка памяти или unknown."""
+    """Объект страницы: блок, субмодель, порт-блок, ячейка памяти или unknown.
+
+    ``props`` хранит стабильные свойства из ``custom_props``, а ``params`` -
+    вычисляемые параметры из ``custom_params`` (например, настройки карты и
+    состояния конечного автомата). Параметры не участвуют в хешах.
+    """
 
     id: str
     address: str
@@ -116,6 +121,8 @@ class ModelObject:
     filename: str = ""
     extra: dict[str, str] = field(default_factory=dict)
     provenance: Provenance = field(default_factory=_unknown_provenance)
+    # Добавлено последним, чтобы не сдвинуть позиции существующих аргументов.
+    params: dict[str, Property] = field(default_factory=dict)
 
     @property
     def is_model_object(self) -> bool:

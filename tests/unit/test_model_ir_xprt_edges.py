@@ -358,6 +358,9 @@ SKIPPED_CHILD = """<Header><project><page>
     <name>`S`</name><class_name>`Субмодель`</class_name><obj_type>`102`</obj_type>
     <page><name></name>
       <object><name>`K`</name><class_name>`Усилитель`</class_name><obj_type>`100`</obj_type>
+        <visual_props>
+          <data><name>`Color`</name><value>`16777215`</value></data>
+        </visual_props>
         <custom_params><data><name>`Y`</name><value>`[0]`</value></data></custom_params>
       </object>
     </page>
@@ -472,9 +475,14 @@ def test_unparsed_points_are_reported():
     assert ir.coverage.discrepancy_counts["wire_points_unparsed"] == 1
 
 
-def test_skipped_counts_include_submodel_pages():
+def test_nested_page_keeps_custom_params_and_skip_counts():
     ir = parse_xprt(SKIPPED_CHILD)
-    assert ir.coverage.skipped["custom_params"] == 1
+    obj = ir.object_by_address("main/S::K")
+    assert obj is not None
+    assert obj.params["Y"].value == "[0]"
+    assert "Y" not in obj.props
+    assert ir.coverage.skipped["visual_props"] == 1
+    assert "custom_params" not in ir.coverage.skipped
 
 
 def test_source_name_is_recorded(tmp_path):

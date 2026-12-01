@@ -135,6 +135,7 @@ class _RawObject:
     points_unparsed: bool
     base_points_unparsed: bool
     props: dict[str, Property]
+    params: dict[str, Property]
     visual_props: dict[str, Property]
     scripts: dict[str, ScriptInfo]
     ports: tuple[_RawPort, ...]
@@ -262,8 +263,9 @@ def _property_value(raw: str) -> tuple[str, bool, int, str]:
 def _parse_props(elem: Any, section: str, ref: str,
                  skipped: dict[str, int]) -> tuple[
                      dict[str, Property], dict[str, Property],
-                     dict[str, ScriptInfo]]:
+                     dict[str, Property], dict[str, ScriptInfo]]:
     props: dict[str, Property] = {}
+    params: dict[str, Property] = {}
     visual: dict[str, Property] = {}
     scripts: dict[str, ScriptInfo] = {}
     for data in _numbered(elem, "data"):
@@ -290,9 +292,6 @@ def _parse_props(elem: Any, section: str, ref: str,
                 provenance=Provenance(SourceKind.XPRT,
                                       ProvenanceStatus.MEASURED, ref))
             continue
-        if section == "custom_params":
-            skipped["custom_params"] = skipped.get("custom_params", 0) + 1
-            continue
         if section == "visual_props" and name not in KEEP_VISUAL_PROPS:
             skipped["visual_props"] = skipped.get("visual_props", 0) + 1
             continue
@@ -305,9 +304,11 @@ def _parse_props(elem: Any, section: str, ref: str,
                                   ProvenanceStatus.MEASURED, ref))
         if section == "visual_props":
             visual[name] = prop
+        elif section == "custom_params":
+            params[name] = prop
         else:
             props[name] = prop
-    return props, visual, scripts
+    return props, params, visual, scripts
 
 
 def _parse_ports(elem: Any) -> tuple[_RawPort, ...]:
@@ -331,6 +332,7 @@ def _parse_object(elem: Any, order: int, ref: str) -> _RawObject:
     skipped: dict[str, int] = {}
     fields: dict[str, str] = {}
     props: dict[str, Property] = {}
+    params: dict[str, Property] = {}
     visual: dict[str, Property] = {}
     scripts: dict[str, ScriptInfo] = {}
     points: tuple[tuple[float, float], ...] = ()
@@ -354,8 +356,9 @@ def _parse_object(elem: Any, order: int, ref: str) -> _RawObject:
             ports = _parse_ports(elem)
             continue
         if tag in ("custom_props", "custom_params", "visual_props"):
-            p, v, s = _parse_props(child, tag, ref, skipped)
+            p, m, v, s = _parse_props(child, tag, ref, skipped)
             props.update(p)
+            params.update(m)
             visual.update(v)
             scripts.update(s)
             continue
@@ -381,7 +384,8 @@ def _parse_object(elem: Any, order: int, ref: str) -> _RawObject:
         order=order, fields=fields, points=points, base_points=base_points,
         points_unparsed=points_unparsed,
         base_points_unparsed=base_points_unparsed,
-        props=props, visual_props=visual, scripts=scripts, ports=ports,
+        props=props, params=params,
+        visual_props=visual, scripts=scripts, ports=ports,
         skipped=skipped, nested_objects=nested)
 
 
@@ -594,6 +598,7 @@ class _Converter:
                         class_name=raw.fields.get("class_name", ""),
                         obj_type=obj_type, order=raw.order, kind=kind_obj,
                         points=raw.points, props=raw.props,
+                        params=raw.params,
                         visual_props=raw.visual_props, scripts=raw.scripts,
                         ports=ports,
                         uid=uid,

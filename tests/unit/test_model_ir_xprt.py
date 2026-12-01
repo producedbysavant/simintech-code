@@ -285,12 +285,14 @@ def test_properties_scripts_and_volatile_values():
     assert obj.visual_props["PortNames"].value == "VAR"
     assert "Color" not in obj.visual_props
     assert "Y" not in obj.props
+    assert obj.params["Y"].value == "[0]"
+    assert obj.params["Y"].section == "custom_params"
     assert obj.uid == "42"
     assert obj.scripts["Script"].present is True
     assert obj.scripts["Script"].length > 0
     assert obj.scripts["Script"].sha256
     assert obj.scripts["OnInitScript"].present is True
-    assert ir.coverage.skipped["custom_params"] == 1
+    assert "custom_params" not in ir.coverage.skipped
     assert ir.coverage.skipped["visual_props"] == 1
 
     again = parse_xprt(PROPS_MODEL)
@@ -317,3 +319,51 @@ def test_properties_scripts_and_volatile_values():
     points_ir = parse_xprt(changed_points)
     assert points_ir.meta.structure_hash == ir.meta.structure_hash
     assert points_ir.meta.content_hash != ir.meta.content_hash
+
+
+FSM_PARAMS_MODEL = """<Header><project><page>
+  <object>
+    <name>`FSM`</name>
+    <class_name>`Конечные автоматы - Карта состояний`</class_name>
+    <obj_type>`100`</obj_type>
+    <custom_props>
+      <data><name>`LabelText`</name><value>`автомат`</value></data>
+    </custom_props>
+    <custom_params>
+      <data><name>`default_state`</name><value>`1`</value></data>
+      <data><name>`state_counter`</name><value>`1`</value></data>
+      <data><name>`state_flags_name`</name><value>`fsm_flags`</value></data>
+    </custom_params>
+  </object>
+  <object>
+    <name>`State_0`</name>
+    <class_name>`Конечные автоматы - Состояние автомата`</class_name>
+    <obj_type>`100`</obj_type>
+    <custom_props>
+      <data><name>`is_default`</name><value>`1`</value></data>
+    </custom_props>
+    <custom_params>
+      <data><name>`self_state_number`</name><value>`1`</value></data>
+      <data><name>`local_active_name`</name><value>`st_active`</value></data>
+    </custom_params>
+  </object>
+</page></project></Header>"""
+
+
+def test_fsm_custom_params_are_kept_separately_from_custom_props():
+    ir = parse_xprt(FSM_PARAMS_MODEL)
+
+    fsm = ir.object_by_address("main::FSM")
+    assert fsm is not None
+    assert fsm.params["default_state"].value == "1"
+    assert fsm.params["state_counter"].value == "1"
+    assert fsm.params["state_flags_name"].value == "fsm_flags"
+    assert fsm.props["LabelText"].value == "автомат"
+    assert "default_state" not in fsm.props
+
+    state = ir.object_by_address("main::State_0")
+    assert state is not None
+    assert state.params["self_state_number"].value == "1"
+    assert state.params["local_active_name"].value == "st_active"
+    assert state.props["is_default"].value == "1"
+    assert "self_state_number" not in state.props

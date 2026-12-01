@@ -536,6 +536,9 @@ class _Builder:
                 order=record.order, kind=kind_obj,
                 points=_points(record.values.get("points")),
                 props=props, visual_props=visual, scripts=scripts,
+                # Текст не различает custom_props и custom_params:
+                # вычисляемые параметры остаются пустыми, а не угадываются.
+                params={},
                 ports=tuple(port_items),
                 uid=str(record.values.get("uid", "")),
                 filename=str(record.values.get("filename", "")),
