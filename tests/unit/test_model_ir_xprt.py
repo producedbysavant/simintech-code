@@ -105,6 +105,7 @@ def test_wire_and_branch_resolve_to_objects_and_ports():
     assert wire.end.object_name == "B"
     assert wire.end.port_index == 0
     assert wire.points == ((0.0, 0.0), (16.0, 0.0))
+    assert wire.class_name == "Математическая связь"
 
     branch = ir.wire(ir.wires[1].id)
     assert branch is not None
@@ -114,10 +115,55 @@ def test_wire_and_branch_resolve_to_objects_and_ports():
     assert branch.branch_node == 0
     assert branch.end.object_name == "B"
     assert branch.end.port_index == 1
+    assert branch.class_name == "Математическая связь"
     assert ir.coverage.wires == 2
     assert ir.coverage.branches == 1
     assert ir.coverage.unresolved_ends == 0
     assert ir.coverage.unresolved_branches == 0
+
+
+FSM_WIRE_MODEL = """<Header><project><page>
+  <object>
+    <name>`S1`</name><class_name>`Состояние автомата`</class_name>
+    <obj_type>`100`</obj_type>
+    <ports><port><name>`y`</name><mode>`1`</mode></port></ports>
+  </object>
+  <object>
+    <name>`S2`</name><class_name>`Состояние автомата`</class_name>
+    <obj_type>`100`</obj_type>
+    <ports><port><name>`u`</name><mode>`0`</mode></port></ports>
+  </object>
+  <object>
+    <name>`KA_BlockStateWire`</name>
+    <class_name>`КА - Связь блоков состояний`</class_name>
+    <obj_type>`101`</obj_type>
+    <start_bl_index>`0`</start_bl_index>
+    <start_port_index>`0`</start_port_index>
+    <end_bl_index>`1`</end_bl_index>
+    <end_port_index>`0`</end_port_index>
+  </object>
+  <object>
+    <name>`W_no_class`</name>
+    <obj_type>`101`</obj_type>
+    <start_bl_index>`0`</start_bl_index>
+    <start_port_index>`0`</start_port_index>
+    <end_bl_index>`1`</end_bl_index>
+    <end_port_index>`0`</end_port_index>
+  </object>
+</page></project></Header>"""
+
+
+def test_wire_class_name_is_preserved_and_missing_class_stays_empty():
+    ir = parse_xprt(FSM_WIRE_MODEL)
+
+    assert len(ir.wires) == 2
+    fsm = next(item for item in ir.wires
+               if item.name == "KA_BlockStateWire")
+    assert fsm.class_name == "КА - Связь блоков состояний"
+    assert fsm.kind is WireKind.WIRE
+
+    plain = next(item for item in ir.wires if item.name == "W_no_class")
+    assert plain.class_name == ""
 
 
 SUBMODEL_MODEL = """<Header><project><page>
@@ -239,12 +285,14 @@ def test_properties_scripts_and_volatile_values():
     assert obj.visual_props["PortNames"].value == "VAR"
     assert "Color" not in obj.visual_props
     assert "Y" not in obj.props
+    assert obj.params["Y"].value == "[0]"
+    assert obj.params["Y"].section == "custom_params"
     assert obj.uid == "42"
     assert obj.scripts["Script"].present is True
     assert obj.scripts["Script"].length > 0
     assert obj.scripts["Script"].sha256
     assert obj.scripts["OnInitScript"].present is True
-    assert ir.coverage.skipped["custom_params"] == 1
+    assert "custom_params" not in ir.coverage.skipped
     assert ir.coverage.skipped["visual_props"] == 1
 
     again = parse_xprt(PROPS_MODEL)
@@ -271,3 +319,51 @@ def test_properties_scripts_and_volatile_values():
     points_ir = parse_xprt(changed_points)
     assert points_ir.meta.structure_hash == ir.meta.structure_hash
     assert points_ir.meta.content_hash != ir.meta.content_hash
+
+
+FSM_PARAMS_MODEL = """<Header><project><page>
+  <object>
+    <name>`FSM`</name>
+    <class_name>`Конечные автоматы - Карта состояний`</class_name>
+    <obj_type>`100`</obj_type>
+    <custom_props>
+      <data><name>`LabelText`</name><value>`автомат`</value></data>
+    </custom_props>
+    <custom_params>
+      <data><name>`default_state`</name><value>`1`</value></data>
+      <data><name>`state_counter`</name><value>`1`</value></data>
+      <data><name>`state_flags_name`</name><value>`fsm_flags`</value></data>
+    </custom_params>
+  </object>
+  <object>
+    <name>`State_0`</name>
+    <class_name>`Конечные автоматы - Состояние автомата`</class_name>
+    <obj_type>`100`</obj_type>
+    <custom_props>
+      <data><name>`is_default`</name><value>`1`</value></data>
+    </custom_props>
+    <custom_params>
+      <data><name>`self_state_number`</name><value>`1`</value></data>
+      <data><name>`local_active_name`</name><value>`st_active`</value></data>
+    </custom_params>
+  </object>
+</page></project></Header>"""
+
+
+def test_fsm_custom_params_are_kept_separately_from_custom_props():
+    ir = parse_xprt(FSM_PARAMS_MODEL)
+
+    fsm = ir.object_by_address("main::FSM")
+    assert fsm is not None
+    assert fsm.params["default_state"].value == "1"
+    assert fsm.params["state_counter"].value == "1"
+    assert fsm.params["state_flags_name"].value == "fsm_flags"
+    assert fsm.props["LabelText"].value == "автомат"
+    assert "default_state" not in fsm.props
+
+    state = ir.object_by_address("main::State_0")
+    assert state is not None
+    assert state.params["self_state_number"].value == "1"
+    assert state.params["local_active_name"].value == "st_active"
+    assert state.props["is_default"].value == "1"
+    assert "self_state_number" not in state.props

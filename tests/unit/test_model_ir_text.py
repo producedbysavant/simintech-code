@@ -101,6 +101,8 @@ def test_text_model_builds_containers_objects_and_synthetic_ports():
     assert branch.branch_parent_id == parent.id
     assert branch.start.object_id == parent.id
     assert parent.points == ((0.0, 0.0), (100.0, 0.0))
+    # Текст не несёт класс провода: поле остаётся пустым, а не угадывается.
+    assert all(item.class_name == "" for item in ir.wires)
 
     again = parse_model_text(TEXT)
     assert again.meta.structure_hash == ir.meta.structure_hash

@@ -93,7 +93,12 @@ class ModelPort:
 
 @dataclass(frozen=True, slots=True)
 class ModelObject:
-    """Объект страницы: блок, субмодель, порт-блок, ячейка памяти или unknown."""
+    """Объект страницы: блок, субмодель, порт-блок, ячейка памяти или unknown.
+
+    ``props`` хранит стабильные свойства из ``custom_props``, а ``params`` -
+    вычисляемые параметры из ``custom_params`` (например, настройки карты и
+    состояния конечного автомата). Параметры не участвуют в хешах.
+    """
 
     id: str
     address: str
@@ -116,6 +121,8 @@ class ModelObject:
     filename: str = ""
     extra: dict[str, str] = field(default_factory=dict)
     provenance: Provenance = field(default_factory=_unknown_provenance)
+    # Добавлено последним, чтобы не сдвинуть позиции существующих аргументов.
+    params: dict[str, Property] = field(default_factory=dict)
 
     @property
     def is_model_object(self) -> bool:
@@ -172,6 +179,11 @@ class ModelWire:
     parent_status: ProvenanceStatus = ProvenanceStatus.UNKNOWN
     props: dict[str, Property] = field(default_factory=dict)
     provenance: Provenance = field(default_factory=_unknown_provenance)
+    # Класс провода из .xprt: обычно «Математическая связь», а переходы
+    # конечного автомата несут «КА - Связь блоков состояний»,
+    # «Связь состояния» и «Связь состояния 2». Поле добавлено последним,
+    # чтобы не сдвигать позиции уже существующих аргументов.
+    class_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
