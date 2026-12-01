@@ -172,6 +172,11 @@ class ModelWire:
     parent_status: ProvenanceStatus = ProvenanceStatus.UNKNOWN
     props: dict[str, Property] = field(default_factory=dict)
     provenance: Provenance = field(default_factory=_unknown_provenance)
+    # Класс провода из .xprt: обычно «Математическая связь», а переходы
+    # конечного автомата несут «КА - Связь блоков состояний»,
+    # «Связь состояния» и «Связь состояния 2». Поле добавлено последним,
+    # чтобы не сдвигать позиции уже существующих аргументов.
+    class_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

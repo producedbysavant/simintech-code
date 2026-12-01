@@ -769,7 +769,8 @@ class _Converter:
             branch_parent_id=parent_id, branch_node=parent_node,
             parent_status=parent_status, props=raw.props,
             provenance=Provenance(SourceKind.XPRT,
-                                  ProvenanceStatus.MEASURED, entity.address))
+                                  ProvenanceStatus.MEASURED, entity.address),
+            class_name=fields.get("class_name", ""))
         self.wires.append(wire)
         entity.wire = wire
 

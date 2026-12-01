@@ -571,7 +571,11 @@ class _Builder:
                 points=_points(record.values.get("points")),
                 provenance=Provenance(SourceKind.MODEL_TEXT,
                                       ProvenanceStatus.HYPOTHESIS,
-                                      f"{address}::{name}")))
+                                      f"{address}::{name}"),
+                # Декларативный текст не несёт класс провода: у провода
+                # `type = "wire"`, а класс переходов автомата есть только
+                # в .xprt. Пустая строка честнее догадки.
+                class_name=""))
         child_ids: list[str] = []
         for record in records:
             if not record.subsystem:
