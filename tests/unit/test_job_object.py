@@ -45,6 +45,21 @@ def test_is_process_alive_false_for_nonpositive_pid(monkeypatch):
     assert job_object.is_process_alive(0) is False
 
 
+def test_process_start_time_none_outside_windows(monkeypatch):
+    """Время создания процесса вне Windows недоступно."""
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    assert job_object.process_start_time(1234) is None
+
+
+def test_process_start_time_rejects_nonpositive_pid(monkeypatch):
+    """Неположительный PID отвергается до обращения к kernel32."""
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    assert job_object.process_start_time(0) is None
+    assert job_object.process_start_time(-1) is None
+
+
 def test_close_handle_is_noop_outside_windows(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
 
