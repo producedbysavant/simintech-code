@@ -505,3 +505,19 @@ def test_bytes_and_file_byte_limits(tmp_path):
     path.write_bytes(MINIMAL.encode("utf-8"))
     with pytest.raises(ModelIRLimitError):
         parse_xprt_file(path, limits=Limits(max_bytes=10))
+
+
+def test_default_limits_allow_large_models():
+    """Пределы по умолчанию вмещают крупные реальные выгрузки.
+
+    Замер 02.12.2026: выгрузка крупной модели ЭВС360 весила 142 МБ и
+    упиралась в старый предел 64 МиБ. Потолок поднят в 10 раз; это
+    по-прежнему отказ для файла сверх него, а не отсутствие защиты.
+    """
+    from simintech_api.model_ir.xprt_model import (
+        DEFAULT_MAX_BYTES, DEFAULT_MAX_OBJECTS, DEFAULT_MAX_WIRES)
+
+    assert DEFAULT_MAX_BYTES == 640 * 1024 * 1024
+    assert DEFAULT_MAX_OBJECTS == 1_000_000
+    assert DEFAULT_MAX_WIRES == 2_000_000
+    assert 142_310_574 < DEFAULT_MAX_BYTES
