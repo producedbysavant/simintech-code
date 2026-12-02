@@ -35,6 +35,8 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SYNCHRONIZE = 0x00100000
 #: Код выхода живого процесса (`GetExitCodeProcess`).
 _STILL_ACTIVE = 259
+#: Сдвиг между эпохой FILETIME (1601) и эпохой Unix (1970), в секундах.
+_FILETIME_EPOCH_OFFSET = 11644473600.0
 
 
 class _IoCounters(ctypes.Structure):
@@ -170,6 +172,55 @@ def is_process_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+class _FileTime(ctypes.Structure):
+    """FILETIME: время в 100-нс интервалах с 1601 года."""
+
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32),
+                ("dwHighDateTime", ctypes.c_uint32)]
+
+
+def process_start_time(pid: int) -> Optional[float]:
+    """Время создания процесса (секунды Unix) или None.
+
+    Зачем: снимки процессов (`get_mmain_pids`) читают таблицу не мгновенно
+    и могут не увидеть уже живой `mmain.exe`. Тогда чужой GUI-экземпляр,
+    подключённый клиентом, попал бы в OWNED и был бы снят job-объектом.
+    Время создания читается напрямую (`GetProcessTimes`) и отвечает на
+    вопрос «процесс был до нашей активации?» без сканеров.
+
+    Замер 02.12.2026 (поставка 2.26.9.29): `CoCreateInstance` на каждую
+    активацию отдаёт свой процесс (поведение `REGCLS_SINGLEUSE`), поэтому
+    время создания своего сервера всегда позже начала активации.
+
+    None: не Windows, pid <= 0 или процесс не открылся; вызывающий обязан
+    вернуться к прежнему критерию по снимкам.
+    """
+    if sys.platform != "win32":
+        return None
+    if pid <= 0:
+        return None
+
+    kernel32 = _kernel32()
+    handle = kernel32.OpenProcess(
+        _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        created = _FileTime()
+        exited = _FileTime()
+        kernel_time = _FileTime()
+        user_time = _FileTime()
+        if not kernel32.GetProcessTimes(
+                handle, ctypes.byref(created), ctypes.byref(exited),
+                ctypes.byref(kernel_time), ctypes.byref(user_time)):
+            return None
+        ticks = ((int(created.dwHighDateTime) << 32)
+                 | int(created.dwLowDateTime))
+        return ticks / 10_000_000.0 - _FILETIME_EPOCH_OFFSET
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _kernel32() -> Any:
     """`kernel32` с прототипами нужных функций (`use_last_error=True`).
 
@@ -193,6 +244,10 @@ def _kernel32() -> Any:
         ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
     kernel32.GetExitCodeProcess.restype = ctypes.c_int
     kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.GetProcessTimes.restype = ctypes.c_int
+    kernel32.GetProcessTimes.argtypes = (
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p)
     kernel32.CloseHandle.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
     return kernel32

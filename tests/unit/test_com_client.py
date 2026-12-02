@@ -8,6 +8,7 @@ comtypes на Linux падает при импорте (COM доступен т�
 
 import os
 import sys
+import time
 import types
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
@@ -181,6 +182,10 @@ def _make_client(monkeypatch, fake: FakeServer):
     monkeypatch.setattr(cc, "assign_kill_on_close", lambda pid: (777, 0))
     monkeypatch.setattr(cc, "close_handle", lambda handle: None)
     monkeypatch.setattr(cc, "is_process_alive", lambda pid: False)
+    # Время создания процесса: Win32-вызов; по умолчанию его нет, и
+    # владение решается прежним критерием по снимкам. Тесты, которым нужен
+    # признак времени, подменяют функцию сами.
+    monkeypatch.setattr(cc, "process_start_time", lambda pid: None)
     return cc.COMClient(silent_mode=True)
 
 
@@ -391,6 +396,52 @@ def test_connect_retries_snapshot_for_fresh_pid(monkeypatch):
 
     assert client.session_pid == 12345
     assert client.ownership is SessionOwnership.OWNED
+
+
+def test_connect_existing_process_missed_by_snapshot_is_external(monkeypatch):
+    """Процесс, созданный до активации, не наш даже при промахе снимка.
+
+    Снимки процессов читают таблицу не мгновенно. Если живой GUI-экземпляр
+    не попал в снимок «до», признак OWNED сделал бы его целью kill job'а.
+    Время создания отвечает на вопрос напрямую.
+    """
+    from simintech_api.core import com_client as cc
+    from simintech_api.core.com_client import SessionOwnership
+
+    fake = FakeServer()
+    client = _make_client(monkeypatch, fake)
+    monkeypatch.setattr(cc, "process_start_time", lambda pid: 0.0)
+
+    snapshots = [set(), {12345}]
+    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+
+    client.connect()
+
+    assert client.session_pid == 12345
+    assert client.ownership is SessionOwnership.EXTERNAL
+    assert client.job_handle is None
+    assert ("SetNoCloseAppFlag", 1) not in fake.calls
+    assert ("SetSilentMode", 1) not in fake.calls
+
+
+def test_connect_new_process_is_owned_by_creation_time(monkeypatch):
+    """Процесс, созданный после начала активации, это наша сессия."""
+    from simintech_api.core import com_client as cc
+    from simintech_api.core.com_client import SessionOwnership
+
+    fake = FakeServer()
+    client = _make_client(monkeypatch, fake)
+    monkeypatch.setattr(
+        cc, "process_start_time", lambda pid: time.time() + 1000.0)
+
+    snapshots = [set(), {12345}]
+    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+
+    client.connect()
+
+    assert client.session_pid == 12345
+    assert client.ownership is SessionOwnership.OWNED
+    assert client.job_handle == 777
 
 
 def test_shutdown_owned_session_waits_then_kills_exact_pid(monkeypatch):
