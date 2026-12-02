@@ -444,6 +444,34 @@ def test_connect_new_process_is_owned_by_creation_time(monkeypatch):
     assert client.job_handle == 777
 
 
+def test_connect_clock_tolerance_keeps_fresh_process_owned(monkeypatch):
+    """Допуск часов не превращает свежий процесс в EXTERNAL.
+
+    FILETIME и `time.time()` квантуются: созданный сразу после активации
+    процесс может выглядеть на доли секунды старше. Допуск покрывает это,
+    но не настолько, чтобы пропустить процесс, живший до активации.
+    """
+    from simintech_api.core import com_client as cc
+    from simintech_api.core.com_client import SessionOwnership
+
+    class _FakeTime:
+        @staticmethod
+        def time():
+            return 1000.0
+
+    fake = FakeServer()
+    client = _make_client(monkeypatch, fake)
+    monkeypatch.setattr(cc, "time", _FakeTime)
+    monkeypatch.setattr(cc, "process_start_time", lambda pid: 999.99)
+
+    snapshots = [set(), {12345}]
+    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+
+    client.connect()
+
+    assert client.ownership is SessionOwnership.OWNED
+
+
 def test_shutdown_owned_session_waits_then_kills_exact_pid(monkeypatch):
     """Managed shutdown ждёт PID и убивает его, если он всё ещё жив.
 

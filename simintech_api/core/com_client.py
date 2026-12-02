@@ -109,6 +109,11 @@ class COMClient:
         Для OWNED-сессии процесс дополнительно назначается в job-объект с
         `KILL_ON_JOB_CLOSE` (`job_handle`): смерть процесса-клиента снимает
         сервер силами ядра. Отказ назначения сессию не ломает (`job_error`).
+
+        Владение доказывается `GetProcessID` и временем создания процесса:
+        процесс, созданный до начала активации, считается EXTERNAL, даже
+        если снимок процессов его не увидел. Снимки остаются запасным
+        критерием на случай, когда время создания недоступно.
         """
         if not self.is_available:
             raise ComConnectionError(
@@ -177,24 +182,25 @@ class COMClient:
             process_start_time(self._session_pid)
             if self._session_pid is not None and self._session_pid > 0
             else None)
+        existed_before = _existed_before(created_at, activation_started)
 
         after_pids = get_mmain_pids()
         if (self._session_pid is not None and self._session_pid > 0
                 and self._session_pid not in before_pids
-                and not _existed_before(created_at, activation_started)
+                and not existed_before
                 and self._session_pid not in after_pids):
             # Свежий процесс мог не попасть в снимок: сканеры (wmic/
             # tasklist/powershell) читают таблицу процессов не мгновенно.
             # Одна перепроверка снимает ложный UNKNOWN, не меняя критерий:
-            # владение доказывается отсутствием PID ДО подключения и
-            # присутствием после — перепроверяется только «после» (находка
-            # ревью simintech-mcp#41: ложный UNKNOWN оставлял жить свой
-            # процесс и отказывал в работе).
+            # процесс создан позже начала активации (время создания) и
+            # присутствует после; снимок «до» остаётся первым фильтром.
+            # Перепроверяется только «после» (находка ревью simintech-mcp#41:
+            # ложный UNKNOWN оставлял жить свой процесс и отказывал в работе).
             after_pids = get_mmain_pids()
         if self._session_pid is not None and self._session_pid > 0:
             if self._session_pid in before_pids:
                 self._ownership = SessionOwnership.EXTERNAL
-            elif _existed_before(created_at, activation_started):
+            elif existed_before:
                 # Снимок «до» промахнулся, но время создания доказывает:
                 # процесс жил до нашей активации.
                 self._ownership = SessionOwnership.EXTERNAL
