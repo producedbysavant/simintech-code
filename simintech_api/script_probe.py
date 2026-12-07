@@ -250,7 +250,8 @@ class ContourOutcome(NamedTuple):
     lines: List[str]
 
 
-def classify_page_result(text: str, *, time_grew: bool) -> ContourOutcome:
+def classify_page_result(text: str, *, time_grew: bool,
+                         time_required: bool = True) -> ContourOutcome:
     """Классифицировать исход по файлу результата и росту времени.
 
     До этой функции мост различал только «есть ровно одна пара маркеров» или
@@ -267,6 +268,11 @@ def classify_page_result(text: str, *, time_grew: bool) -> ContourOutcome:
     * начальный есть, конечного нет — тело оборвалось на исполнении (ошибка
       времени выполнения молча прекращает скрипт);
     * оба есть — тело дошло до конца; исход зависит от того, пошёл ли расчёт.
+
+    `time_required=False`: режим операций над метаданными (`ProjectStart`
+    исполняет `initialization` и сразу останавливается): рост модельного
+    времени не ожидается и не является признаком успеха. Обе пары маркеров
+    по-прежнему обязательны: они доказывают, что тело дошло до конца.
     """
     lines = text.splitlines()
     begins = [index for index, line in enumerate(lines)
@@ -279,7 +285,8 @@ def classify_page_result(text: str, *, time_grew: bool) -> ContourOutcome:
             if line == PAGE_END_MARKER and index > start]
     if not ends:
         return ContourOutcome(kind=OUTCOME_ABORTED, lines=lines[start + 1:])
-    kind = OUTCOME_OK if time_grew else OUTCOME_MODEL_NOT_RUNNING
+    kind = (OUTCOME_OK if time_grew or not time_required
+            else OUTCOME_MODEL_NOT_RUNNING)
     return ContourOutcome(kind=kind, lines=lines[start + 1:ends[0]])
 
 
