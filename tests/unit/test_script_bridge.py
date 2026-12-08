@@ -95,7 +95,7 @@ class FakeEnv:
                  state_read_raises_after_stop=None,
                  current_page_raises=False,
                  dump_fails_before_install=False, raw_result=None,
-                 time_grows_after_s=None):
+                 time_grows_after_s=None, start_writes_result=False):
         #: Имена страниц — как их пишет выгрузка; первая всегда главная.
         self.pages = list(pages)
         #: Скрипты страниц. Имя `installed` сохранено намеренно: на нём стоят
@@ -200,6 +200,10 @@ class FakeEnv:
         #: Нужен контуру: его маркеры (`CTX_*`) пишет сам скрипт, а подделка по
         #: умолчанию пишет маркеры моста.
         self.raw_result = raw_result
+        #: Модель «тело исполнилось на `ProjectStart`»: в реальной среде
+        #: `initialization` исполняется именно там, а не на `ProjectRun`.
+        #: Нужна режиму метаданных, который расчёт не запускает.
+        self.start_writes_result = start_writes_result
 
     def call(self, name, *args):
         self.calls.append((name, args))
@@ -267,6 +271,8 @@ class FakeEnv:
             # моделируется: этот фейк проверяет протокол вызовов и переходы.
             self._time = 0.0
             self.state = 1
+            if self.start_writes_result:
+                self._maybe_write_result()
             return 1
         if name == "ProjectRun":
             if self.run_raises is not None:
@@ -1337,6 +1343,63 @@ def test_contour_early_exit_when_growth_lags_past_body_end_grace(tmp_path):
 
     assert result.outcome.kind == OUTCOME_MODEL_NOT_RUNNING
     assert elapsed < 6, f"ранний выход не сработал: {elapsed:.1f} с (ждали 30)"
+
+
+# ─── Режим метаданных: ProjectStart без ожидания роста ───────────────────────
+
+
+def test_run_page_script_init_uses_project_start_without_time_wait(tmp_path):
+    """Метаданные: `ProjectStart`, маркеры, `ProjectStop`; роста не ждём.
+
+    Режим существует ради правок метаданных (переименование блока): тело
+    исполняется на инициализации, а не в расчёте. Поэтому в вызовах не должно
+    быть ни `ProjectRun`, ни опроса `GetProjectTime`: именно они стоили
+    десятки секунд на модели, которая структурно не считает.
+    """
+    env, bridge = _bridge(
+        time_grows=False, start_writes_result=True,
+        raw_result=f"{PAGE_BEGIN_MARKER}\nA\n{PAGE_END_MARKER}\n")
+
+    started = time.monotonic()
+    result = bridge.run_page_script_init("x();", tmp_path / "i.txt")
+    elapsed = time.monotonic() - started
+
+    assert result.outcome.kind == OUTCOME_OK
+    assert result.outcome.lines == ["A"]
+    assert result.restored_script == "seterrorflag(0);"
+    called = [name for name, _ in env.calls]
+    assert "ProjectStart" in called
+    assert "ProjectRun" not in called, "режим метаданных запустил расчёт"
+    assert "GetProjectTime" not in called, "режим метаданных ждал роста времени"
+    assert "ProjectStop" in called
+    assert env.state == 0
+    assert elapsed < 5, f"режим метаданных ждал {elapsed:.1f} с"
+
+
+def test_run_page_script_init_reports_not_compiled_when_file_absent(tmp_path):
+    """Нет файла: тело не собралось; ожидание ограничено `body_end_grace_s`."""
+    env = FakeEnv(start_writes_result=True, writes_result=False)
+    bridge = ScriptBridge(env, project_id=42, time_growth_timeout_s=0.2,
+                          body_end_grace_s=0.2)
+
+    result = bridge.run_page_script_init("x();", tmp_path / "i.txt")
+
+    assert result.outcome.kind == OUTCOME_NOT_COMPILED
+    assert result.outcome.lines == []
+
+
+def test_run_page_script_init_reports_abort_with_written_lines(tmp_path):
+    """Обрыв на инициализации виден по начальному маркеру без конечного."""
+    env = FakeEnv(
+        start_writes_result=True,
+        raw_result=f"{PAGE_BEGIN_MARKER}\nУСПЕЛО\n")
+    bridge = ScriptBridge(env, project_id=42, time_growth_timeout_s=0.2,
+                          body_end_grace_s=0.2)
+
+    result = bridge.run_page_script_init("x();", tmp_path / "i.txt")
+
+    assert result.outcome.kind == OUTCOME_ABORTED
+    assert result.outcome.lines == ["УСПЕЛО"]
 
 
 # ─── Чтение скрипта страницы ─────────────────────────────────────────────────

@@ -580,3 +580,25 @@ def test_classify_page_result_reads_five_outcomes():
 
     section_skipped = classify_page_result("", time_grew=True)
     assert section_skipped.kind == OUTCOME_SECTION_NOT_RUN
+
+
+def test_classify_page_result_metadata_mode_does_not_require_time_growth():
+    """Метаданные: обе пары маркеров: успех, даже если время не росло.
+
+    Маркеры по-прежнему обязательны: без них тело не доказало, что дошло до
+    конца, и исход остаётся «не собрался»/«оборвался».
+    """
+    full = f"{PAGE_BEGIN_MARKER}\nСТРОКА_ТЕЛА\n{PAGE_END_MARKER}\n"
+    aborted = f"{PAGE_BEGIN_MARKER}\nУСПЕЛО\n"
+
+    ok = classify_page_result(full, time_grew=False, time_required=False)
+    assert ok.kind == OUTCOME_OK
+    assert ok.lines == ["СТРОКА_ТЕЛА"]
+
+    broken = classify_page_result(aborted, time_grew=False,
+                                  time_required=False)
+    assert broken.kind == OUTCOME_ABORTED
+
+    not_compiled = classify_page_result("", time_grew=False,
+                                        time_required=False)
+    assert not_compiled.kind == OUTCOME_NOT_COMPILED

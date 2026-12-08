@@ -332,6 +332,33 @@ class ScriptBridge:
         outcome = classify_page_result(run.text, time_grew=self._last_time_grew)
         return PageRunResult(outcome=outcome, restored_script=run.restored_script)
 
+    def run_page_script_init(self, body: str, result_path: Path) -> PageRunResult:
+        """Выполнить `body` в `initialization` без ожидания роста времени.
+
+        Режим для операций над **метаданными** (переименование блока, правка
+        свойства): тело исполняется на инициализации, а расчёт не запускается.
+        `ProjectStart` исполняет `initialization` и сбрасывает модельное время,
+        после чего проект сразу останавливается; `ProjectRun` и опрос
+        `GetProjectTime` не вызываются. Поэтому вызов не ждёт десятки секунд
+        на модели, которая структурно не считает.
+
+        Цена режима названа прямо: **модельное время сбрасывается**. Проект
+        обязан быть остановлен (это проверяет `_prepare`); вызывающий должен
+        понимать, что результаты прежнего расчёта после вызова не сохранятся.
+
+        Успех доказывают только маркеры `CTX_BEGIN`/`CTX_END`: рост времени
+        здесь не ожидается и признаком успеха не является (`time_required=False`).
+        """
+        target_page_id, before, token = self._prepare()
+        script = build_page_script(body, str(result_path), token=token)
+        run = self._execute_installed(script, result_path, token,
+                                      target_page_id, before,
+                                      time_growth_is_an_error=False,
+                                      start_only=True)
+        outcome = classify_page_result(run.text, time_grew=False,
+                                       time_required=False)
+        return PageRunResult(outcome=outcome, restored_script=run.restored_script)
+
     def read_page_script(self) -> str:
         """Прочитать скрипт текущей страницы, **не запуская расчёт**.
 
@@ -411,7 +438,8 @@ class ScriptBridge:
 
     def _execute_installed(self, script: str, result_path: Path, token: str,
                            target_page_id: int, before: List[str], *,
-                           time_growth_is_an_error: bool = True) -> InstalledRun:
+                           time_growth_is_an_error: bool = True,
+                           start_only: bool = False) -> InstalledRun:
         """Поставить готовый скрипт, посчитать, вернуть прежний, прочитать файл.
 
         `time_growth_is_an_error` — как понимать неподвижное время. Мост
@@ -419,10 +447,19 @@ class ScriptBridge:
         собрался» от «модель не считает». Контур передаёт `False` и получает
         ответ в `self._last_time_grew`, чтобы классифицировать исход по маркерам.
 
+        `start_only`: режим метаданных: вместо `ProjectRun` вызывается
+        `ProjectStart` (он исполняет `initialization` и сбрасывает время),
+        после чего ждём только конечный маркер тела, без опроса роста времени.
+        Успех доказывают маркеры, а не рост.
+
         Уборка (остановка расчёта и возврат прежнего скрипта) идёт в `finally`
         и не зависит от того, каким путём метод вышел: см. комментарий у
         `finally`.
         """
+        if start_only and time_growth_is_an_error:
+            raise ValueError(
+                "start_only несовместим с time_growth_is_an_error: режим "
+                "метаданных не ждёт роста времени и не может требовать его")
         target = None
         original = None
         probe_error = None
@@ -492,13 +529,22 @@ class ScriptBridge:
             # ProjectRun бросил (тогда состояние неизвестно, но остановка
             # безвредна в любом измеренном состоянии).
             calculation_started = True
-            if time_growth_is_an_error:
+            if start_only:
+                # `ProjectStart`: инициализация: тело из `initialization`
+                # исполняется, время сбрасывается, расчёт не идёт. Роста не
+                # ждём: ждём только конечный маркер тела, иначе на несчитающей
+                # модели вызов стоил бы полный таймаут.
+                self._client.call("ProjectStart", self._project_id)
+                self._last_time_grew = False
+                self._wait_for_body_end(result_path)
+            elif time_growth_is_an_error:
                 self._start_and_wait()
                 self._last_time_grew = True
             else:
                 self._last_time_grew = self._try_start_and_wait(result_path)
             text = self._read_result_text(
-                result_path, missing_is_empty=not time_growth_is_an_error)
+                result_path,
+                missing_is_empty=not time_growth_is_an_error or start_only)
         except BaseException as exc:
             probe_error = exc
             raise
@@ -845,6 +891,20 @@ class ScriptBridge:
         if not begins:
             return False
         return any(line == PAGE_END_MARKER for line in lines[begins[0] + 1:])
+
+    def _wait_for_body_end(self, result_path: Path) -> None:
+        """Дождаться конечного маркера тела после `ProjectStart`.
+
+        Это не ожидание роста времени: тело уже исполнилось на инициализации,
+        и признак его завершения: `CTX_END` в файле. Ожидание ограничено
+        `body_end_grace_s`; по истечении файл читается как есть, и
+        классификатор скажет «не собралось» или «оборвалось».
+        """
+        deadline = time.monotonic() + self._body_end_grace_s
+        while not self._body_finished(result_path):
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.05)
 
     def _try_start_and_wait(self, result_path: Optional[Path] = None) -> bool:
         """Запустить расчёт и вернуть, сдвинулось ли модельное время.
