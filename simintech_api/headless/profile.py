@@ -26,7 +26,17 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Protocol, Tuple, cast
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    cast,
+)
 
 from .args import validate_opid
 from .errors import (
@@ -267,6 +277,109 @@ def holder_pid(owner_file: Optional[str] = None) -> Optional[int]:
     """PID держателя из файла владельца (или из state json), если читается."""
     value: Any = read_owner_state(owner_file=owner_file)["holder_pid"]
     return cast(Optional[int], value)
+
+
+def check_profile_context(
+    *,
+    owner_file: Optional[str] = None,
+    state_file: Optional[str] = None,
+) -> None:
+    """Проверить файлы владельца профиля до взятия замка.
+
+    Диагностический `unknown`/`incomplete` после недоказанной очистки
+    блокирует новый запуск до сверки: замок и файлы могли остаться от
+    прерванного клиента, чей процесс ещё жив.
+    """
+    info = read_owner_state(owner_file=owner_file, state_file=state_file)
+    state = info["state"]
+    status = state.get("cleanup_status")
+    if status in ("unknown", "incomplete"):
+        pid = info["holder_pid"]
+        raise OwnershipUnknownError(
+            "Владение профилем SimInTech не подтверждено: файлы владельца "
+            f"(PID {pid if pid is not None else 'неизвестен'}) указывают "
+            f"незавершённую очистку ({status}). Новый запуск заблокирован "
+            "до сверки; чужой процесс не тронут.")
+    del state, status
+
+
+def _default_process_lister(platform: str) -> Tuple[int, ...]:
+    """PID запущенных mmain.exe через штатный сканер библиотеки (Windows)."""
+    if platform != "win32":
+        return ()
+    try:
+        from simintech_api.utils import processes as _processes
+
+        raw = _processes.get_mmain_pids()
+    except HeadlessError:
+        raise
+    except Exception as exc:                                   # noqa: BLE001
+        raise OwnershipUnknownError(
+            "Не удалось проверить запущенные процессы mmain.exe: "
+            f"{type(exc).__name__}: {exc}; владение профилем не "
+            "подтверждено") from exc
+    if raw is None:
+        raise OwnershipUnknownError(
+            "Проверка запущенных процессов mmain.exe не дала результата: "
+            "владение профилем не подтверждено")
+    try:
+        return tuple(sorted({int(pid) for pid in raw}))
+    except (TypeError, ValueError) as exc:
+        raise OwnershipUnknownError(
+            "Список процессов mmain.exe не разобран: владение профилем не "
+            "подтверждено") from exc
+
+
+def check_profile_processes(
+    *,
+    process_lister: Optional[Callable[[], Sequence[int]]] = None,
+    platform: Optional[str] = None,
+) -> Tuple[int, ...]:
+    """Отказать при уже запущенном чужом mmain.exe до старта нового.
+
+    Именованный мьютекс не охватывает запущенный вручную GUI или сироту
+    упавшего держателя, поэтому профиль проверяется отдельно. Чужой процесс
+    не завершается и не подключается: конфликт даёт `ProfileBusyError`, а
+    невозможность проверки: `OwnershipUnknownError`.
+    """
+    effective_platform = platform if platform is not None else sys.platform
+    if process_lister is None:
+        try:
+            pids = _default_process_lister(effective_platform)
+        except OwnershipUnknownError:
+            raise
+    else:
+        try:
+            raw = process_lister()
+        except HeadlessError:
+            raise
+        except Exception as exc:                               # noqa: BLE001
+            raise OwnershipUnknownError(
+                "Не удалось проверить запущенные процессы mmain.exe: "
+                f"{type(exc).__name__}: {exc}; владение профилем не "
+                "подтверждено") from exc
+        if raw is None:
+            raise OwnershipUnknownError(
+                "Проверка запущенных процессов mmain.exe не дала "
+                "результата: владение профилем не подтверждено")
+        try:
+            pids = tuple(sorted({int(pid) for pid in raw}))
+        except (TypeError, ValueError) as exc:
+            raise OwnershipUnknownError(
+                "Список процессов mmain.exe не разобран: владение профилем "
+                "не подтверждено") from exc
+    if pids:
+        listed = ", ".join(str(pid) for pid in pids)
+        raise ProfileBusyError(
+            f"Профиль SimInTech занят: уже запущен процесс mmain.exe "
+            f"(PID {listed}); новый запуск отвергнут, чужой процесс не "
+            "тронут.",
+            holder_pid=pids[0],
+            holder_kind="process",
+            mutex_name=MUTEX_NAME,
+            details={"pids": list(pids)},
+        )
+    return pids
 
 
 _process_state_lock = threading.Lock()

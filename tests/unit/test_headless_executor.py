@@ -20,6 +20,7 @@ from simintech_api.headless import profile as profile_mod  # noqa: E402
 from simintech_api.headless.errors import (  # noqa: E402
     CleanupError,
     CliValidationError,
+    OwnershipUnknownError,
     ProfileBusyError,
     ReconciliationRequiredError,
 )
@@ -1453,6 +1454,180 @@ def test_run_project_expectations_rejected_for_non_text_output(tmp_path):
     assert result2.verified is False
     assert result2.process_status is ProcessStatus.NOT_STARTED
     assert factory.calls == []
+
+
+def test_process_cleanup_error_keeps_lease_and_blocks_journal(tmp_path):
+    source = _make_source(tmp_path)
+    target = tmp_path / "out" / "converted.prt"
+    backend = FakeBackend()
+
+    def fail_callable(_request):
+        raise CleanupError("процесс остался жив")
+
+    executor = HeadlessExecutor(_config(
+        tmp_path, run_callable=fail_callable, backend=backend))
+    result = executor.run(ConvertProjectRequest(
+        source_path=str(source), target_path=str(target),
+        opid="op-proc-cleanup", publish=True))
+
+    assert result.process_status is ProcessStatus.NOT_STARTED
+    assert result.effect_status is EffectStatus.FAILED
+    assert result.cleanup_status in (
+        CleanupStatus.UNKNOWN, CleanupStatus.INCOMPLETE)
+    assert result.verified is False
+    assert result.blocks_new_writes is True
+    assert backend.releases == [], "аренда профиля не должна отпускаться"
+    journal = OperationJournal(str(tmp_path / "journal"))
+    record = journal.load_record("op-proc-cleanup")
+    assert record is not None
+    assert record.cleanup_status in ("unknown", "incomplete")
+    assert record.blocks_new_writes is True
+    assert journal.reconciliation_state().blocks_new_writes is True
+    with pytest.raises(ReconciliationRequiredError):
+        executor.convert_project(
+            str(source), str(target), opid="op-proc-cleanup-next")
+
+
+def test_unexpected_exception_after_spawn_keeps_cleanup_unknown(tmp_path):
+    source = _make_source(tmp_path)
+    target = tmp_path / "out" / "converted.prt"
+    backend = FakeBackend()
+
+    def crash_callable(_request):
+        exc = RuntimeError("сбой после запуска")
+        from simintech_api.headless.errors import cleanup_failure_info
+        from simintech_api.headless.process import _mark_cleanup_unknown
+
+        _mark_cleanup_unknown(exc, "очистка не подтверждена")
+        assert cleanup_failure_info(exc) is not None
+        raise exc
+
+    executor = HeadlessExecutor(_config(
+        tmp_path, run_callable=crash_callable, backend=backend))
+    with pytest.raises(RuntimeError, match="сбой после запуска"):
+        executor.run(ConvertProjectRequest(
+            source_path=str(source), target_path=str(target),
+            opid="op-unexpected-after-spawn", publish=True))
+    assert backend.releases == []
+    journal = OperationJournal(str(tmp_path / "journal"))
+    record = journal.load_record("op-unexpected-after-spawn")
+    assert record is not None
+    assert record.cleanup_status in ("unknown", "incomplete")
+    assert journal.reconciliation_state().blocks_new_writes is True
+
+
+def test_run_project_requires_all_declared_outputs(tmp_path):
+    source = _make_source(tmp_path)
+    executor = HeadlessExecutor(_config(tmp_path, factory=FakeFactory(
+        on_spawn=lambda req: (
+            pathlib.Path(req.cwd, "a.xprt").write_text(
+                VALID_XPRT, encoding="utf-8")))))
+    result = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("a.xprt", "b.xprt"), opid="op-run-partial-outputs"))
+    assert result.process_status is ProcessStatus.COMPLETED
+    assert result.effect_status is EffectStatus.PARTIAL
+    assert result.verified is False
+    assert "b.xprt" in result.error
+    assert result.blocks_new_writes is True
+
+    executor2 = HeadlessExecutor(_config(tmp_path / "all", factory=FakeFactory(
+        on_spawn=lambda req: (
+            pathlib.Path(req.cwd, "a.xprt").write_text(
+                VALID_XPRT, encoding="utf-8"),
+            pathlib.Path(req.cwd, "b.xprt").write_text(
+                VALID_XPRT, encoding="utf-8")))))
+    source2 = _make_source(tmp_path / "all")
+    result2 = executor2.run(RunProjectRequest(
+        source_path=str(source2), end_time=10,
+        output_paths=("a.xprt", "b.xprt"), opid="op-run-all-outputs"))
+    assert result2.effect_status is EffectStatus.VERIFIED
+    assert result2.verified is True
+
+
+def test_preflight_refuses_foreign_mmain_process(tmp_path):
+    source = _make_source(tmp_path)
+    target = tmp_path / "out" / "converted.prt"
+    factory = FakeFactory()
+    executor = HeadlessExecutor(_config(
+        tmp_path, factory=factory,
+        process_lister=lambda: (4321,)))
+    with pytest.raises(ProfileBusyError) as exc:
+        executor.run(ConvertProjectRequest(
+            source_path=str(source), target_path=str(target),
+            opid="op-foreign-mmain", publish=True))
+    assert exc.value.holder_pid == 4321
+    assert "чужой процесс не тронут" in str(exc.value)
+    assert factory.calls == []
+    assert not target.exists()
+
+
+def test_preflight_unknown_process_scan_raises_ownership_unknown(tmp_path):
+    source = _make_source(tmp_path)
+    target = tmp_path / "out" / "converted.prt"
+    factory = FakeFactory()
+
+    def broken_lister():
+        raise RuntimeError("сканер сломан")
+
+    executor = HeadlessExecutor(_config(
+        tmp_path, factory=factory, process_lister=broken_lister))
+    with pytest.raises(OwnershipUnknownError) as exc:
+        executor.run(ConvertProjectRequest(
+            source_path=str(source), target_path=str(target),
+            opid="op-scan-unknown", publish=True))
+    assert "не подтверждено" in str(exc.value)
+    assert factory.calls == []
+
+
+def test_preflight_refuses_diagnostic_cleanup_state(tmp_path):
+    source = _make_source(tmp_path)
+    target = tmp_path / "out" / "converted.prt"
+    state = tmp_path / "state.json"
+    state.write_text(
+        '{"owner_kind": "cli", "pid": 99991, "opid": "op-old", '
+        '"cleanup_status": "unknown", "cleanup_error": "процесс жив"}',
+        encoding="utf-8")
+    factory = FakeFactory()
+    executor = HeadlessExecutor(_config(
+        tmp_path, factory=factory, process_lister=lambda: ()))
+    with pytest.raises(OwnershipUnknownError):
+        executor.run(ConvertProjectRequest(
+            source_path=str(source), target_path=str(target),
+            opid="op-diag-state", publish=True))
+    assert factory.calls == []
+
+
+def test_executor_propagates_lease_warnings(tmp_path):
+    source = _make_source(tmp_path)
+    target = tmp_path / "out" / "converted.xprt"
+
+    class AbandonedBackend(FakeBackend):
+        def wait(self, handle, timeout_ms):
+            self.waits.append((handle, timeout_ms))
+            self.holder = handle
+            return profile_mod.WAIT_ABANDONED
+
+    backend = AbandonedBackend()
+
+    def on_spawn(request):
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        with open(staged_out, "w", encoding="utf-8") as handle:
+            handle.write(VALID_XPRT)
+
+    factory = FakeFactory(on_spawn=on_spawn)
+    executor = HeadlessExecutor(_config(
+        tmp_path, factory=factory, backend=backend))
+    result = executor.run(ConvertProjectRequest(
+        source_path=str(source), target_path=str(target),
+        opid="op-abandoned", publish=True))
+    assert result.effect_status is EffectStatus.VERIFIED
+    assert any("WAIT_ABANDONED" in item for item in result.warnings)
+    record = OperationJournal(str(tmp_path / "journal")).load_record(
+        "op-abandoned")
+    assert record is not None
+    assert any("WAIT_ABANDONED" in item for item in record.warnings)
 
 
 def test_cleanup_unexpected_exception_keeps_journal_and_status(tmp_path,

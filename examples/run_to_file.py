@@ -43,9 +43,11 @@ from simintech_api.headless import (  # noqa: E402
     EffectStatus,
     ExecutionLimits,
     HeadlessConfig,
+    HeadlessError,
     HeadlessExecutor,
     PublicationStatus,
     TypedMacroRequest,
+    WorkspacePolicy,
 )
 
 #: Стандартный каталог результатов (`constants.default_output_dir`). То же
@@ -98,9 +100,21 @@ def _run_headless(
 ) -> int:
     """Изолированная копия шаблона + типизированный макрос и проверка строк."""
     lines = expected_lines(end_time, step)
+    if config is None:
+        engine_config = HeadlessConfig(
+            limits=ExecutionLimits(timeout_s=float(timeout)))
+    else:
+        engine_config = config
+    try:
+        engine_config.effective_policy().validate_target_path(
+            str(output),
+            forbidden_roots=(str(template.resolve().parent),),
+            label="output",
+        )
+    except HeadlessError as exc:
+        print("Сценарий не подтверждён:", exc, file=sys.stderr)
+        return 1
     output.parent.mkdir(parents=True, exist_ok=True)
-    if output.exists():
-        output.unlink()
     typed = TypedMacroRequest(
         kind="write_file",
         project_path=str(template),
@@ -108,17 +122,13 @@ def _run_headless(
         marker_path="",
         lines=lines,
     )
-    if config is None:
-        engine_config = HeadlessConfig(
-            limits=ExecutionLimits(timeout_s=float(timeout)))
-    else:
-        engine_config = config
     executor = HeadlessExecutor(engine_config)
     result = executor.run_macro(
         source_path=str(template),
         typed=typed,
         output_path=str(output),
         publish=True,
+        overwrite=True,
         timeout_s=float(timeout),
     )
     print("шаблон:", template)
@@ -163,6 +173,15 @@ def _run_com_compatibility(
     # Импорт и подключение COM только по явному флагу --com.
     from simintech_api import COMClient, Project
 
+    try:
+        WorkspacePolicy().validate_target_path(
+            str(output),
+            forbidden_roots=(str(template.resolve().parent),),
+            label="output",
+        )
+    except HeadlessError as exc:
+        print("Сценарий не подтверждён:", exc, file=sys.stderr)
+        return 1
     print("Режим совместимости COM: явное подключение COMClient().connect()")
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():

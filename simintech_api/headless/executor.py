@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from typing import (
@@ -49,8 +50,10 @@ from .errors import (
     CliValidationError,
     HeadlessError,
     JournalError,
+    OwnershipUnknownError,
     ProfileBusyError,
     ReconciliationRequiredError,
+    cleanup_failure_info,
 )
 from .journal import OperationIntent, OperationJournal
 from .macros import (
@@ -66,7 +69,12 @@ from .process import (
     ProcessRunner,
     SpawnRequest,
 )
-from .profile import MutexBackend, ProfileLease
+from .profile import (
+    MutexBackend,
+    ProfileLease,
+    check_profile_context,
+    check_profile_processes,
+)
 from .protocol import (
     ArtifactRecord,
     CleanupStatus,
@@ -216,6 +224,7 @@ class HeadlessConfig:
     identity_provider: Optional[
         Callable[[int], Optional[Tuple[Optional[float], str]]]
     ] = None
+    process_lister: Optional[Callable[[], Sequence[int]]] = None
     group_kill: Optional[Callable[[int, int], None]] = None
     group_alive: Optional[Callable[[int], bool]] = None
     clock: Clock = time.monotonic
@@ -363,6 +372,8 @@ class _ExecState:
     workspace: Optional[OperationWorkspace] = None
     staged: Optional[StagedTree] = None
     outcome: Optional[ProcessOutcome] = None
+    process_cleanup_status: Optional[CleanupStatus] = None
+    process_cleanup_error: str = ""
     keep_staged: bool = False
     workspace_cleanup_status: CleanupStatus = CleanupStatus.NOT_REQUIRED
     workspace_cleanup_error: str = ""
@@ -623,10 +634,23 @@ class HeadlessExecutor:
         lease_acquired = False
         try:
             try:
+                check_profile_context(
+                    owner_file=self.config.profile_owner_file,
+                    state_file=self.config.profile_state_file,
+                )
                 lease.acquire()
                 lease_acquired = True
+                for warning in lease.warnings:
+                    if warning not in state.extra_warnings:
+                        state.extra_warnings.append(warning)
+                check_profile_processes(
+                    process_lister=self.config.process_lister,
+                    platform=self._effective_platform(),
+                )
                 result = self._dispatch(request, state, timeout_s)
             except ProfileBusyError:
+                raise
+            except OwnershipUnknownError:
                 raise
             except ReconciliationRequiredError:
                 raise
@@ -857,6 +881,11 @@ class HeadlessExecutor:
 
     # ── Внутренние помощники ──────────────────────────────────────
 
+    def _effective_platform(self) -> str:
+        if self.config.platform is not None:
+            return self.config.platform
+        return "win32" if self.config.kernel32 is not None else sys.platform
+
     def _resolve_opid(self, requested: str) -> str:
         if requested:
             return validate_opid(requested)
@@ -1053,13 +1082,20 @@ class HeadlessExecutor:
         )
         state.prepare_seconds = max(
             0.0, float(self.config.clock()) - state.mono_started)
-        if self.config.run_callable is not None:
-            outcome = self.config.run_callable(spawn_request)
-            if not isinstance(outcome, ProcessOutcome):
-                raise CliValidationError(
-                    "run_callable должен вернуть ProcessOutcome")
-        else:
-            outcome = self.runner.run(spawn_request, cancel=cancel)
+        try:
+            if self.config.run_callable is not None:
+                outcome = self.config.run_callable(spawn_request)
+                if not isinstance(outcome, ProcessOutcome):
+                    raise CliValidationError(
+                        "run_callable должен вернуть ProcessOutcome")
+            else:
+                outcome = self.runner.run(spawn_request, cancel=cancel)
+        except BaseException as exc:
+            info = cleanup_failure_info(exc)
+            if info is not None:
+                state.process_cleanup_status, state.process_cleanup_error = (
+                    info)
+            raise
         state.outcome = outcome
         return outcome
 
@@ -1206,11 +1242,15 @@ class HeadlessExecutor:
     ) -> OperationResult:
         if state.workspace is not None and not state.workspace_cleanup_done:
             self._cleanup_workspace(state)
-        proc_status = (
-            state.outcome.cleanup_status
-            if state.outcome is not None else CleanupStatus.NOT_REQUIRED)
-        proc_error = (
-            state.outcome.cleanup_error if state.outcome is not None else "")
+        if state.outcome is not None:
+            proc_status = state.outcome.cleanup_status
+            proc_error = state.outcome.cleanup_error
+        elif state.process_cleanup_status is not None:
+            proc_status = state.process_cleanup_status
+            proc_error = state.process_cleanup_error
+        else:
+            proc_status = CleanupStatus.NOT_REQUIRED
+            proc_error = ""
         ws_status = state.workspace_cleanup_status
         ws_error = state.workspace_cleanup_error
         statuses = (proc_status, ws_status)
@@ -1368,7 +1408,9 @@ class HeadlessExecutor:
             publication_status=publication_status,
             cleanup_status=(
                 cleanup_status if cleanup_status is not None
-                else CleanupStatus.NOT_REQUIRED),
+                else (state.process_cleanup_status
+                      if state.process_cleanup_status is not None
+                      else CleanupStatus.NOT_REQUIRED)),
             timings=timings,
             error=message,
             warnings=tuple(state.extra_warnings),
@@ -2309,8 +2351,8 @@ class HeadlessExecutor:
             for _, path in resolved_outputs
         ]
         artifacts: List[ArtifactRecord] = []
-        proof = False
         output_checks: List[FileVerification] = []
+        verified_outputs = 0
         single_output = len(resolved_outputs) == 1
         for rel, target in resolved_outputs:
             check = verify_result_file(
@@ -2327,7 +2369,7 @@ class HeadlessExecutor:
             )
             output_checks.append(check)
             if check.ok and check.verified:
-                proof = True
+                verified_outputs += 1
                 actions.append("run_project_file:output_verified")
                 archived = self._archive_artifact(state, target, rel)
                 artifact_path = target
@@ -2344,6 +2386,7 @@ class HeadlessExecutor:
                     mtime_ns=mtime, fresh=True))
             elif check.error:
                 errors.append(f"{rel}: {check.error}")
+        validator_confirmed = False
         if request.validator is not None:
             probe_path = (
                 resolved_outputs[0][1] if resolved_outputs
@@ -2355,16 +2398,32 @@ class HeadlessExecutor:
                 errors.append(
                     f"валидатор завершился ошибкой: {type(exc).__name__}")
             if validated:
-                proof = True
+                validator_confirmed = True
                 actions.append("run_project_file:validator_confirmed")
+        expected_outputs = len(resolved_outputs)
+        all_outputs_verified = (
+            expected_outputs > 0
+            and verified_outputs == expected_outputs)
+        partial_outputs = (
+            0 < verified_outputs < expected_outputs)
+        if expected_outputs:
+            proof = all_outputs_verified
+            partial_proof = partial_outputs
+        else:
+            proof = validator_confirmed
+            partial_proof = False
         error = "; ".join(errors)
         effect = EffectStatus.UNVERIFIED
         if source_changed:
-            effect = EffectStatus.PARTIAL if proof else EffectStatus.FAILED
+            effect = (
+                EffectStatus.PARTIAL if (proof or partial_proof)
+                else EffectStatus.FAILED)
             error = source_changed
         elif process_status is ProcessStatus.COMPLETED:
             if proof:
                 effect = EffectStatus.VERIFIED
+            elif partial_proof:
+                effect = EffectStatus.PARTIAL
             else:
                 effect = EffectStatus.UNVERIFIED
                 if not error:
@@ -2373,12 +2432,16 @@ class HeadlessExecutor:
                         "сохранённый выход или объявленный валидатор")
         elif process_status in (
                 ProcessStatus.FAILED, ProcessStatus.CRASHED):
-            effect = EffectStatus.PARTIAL if proof else EffectStatus.FAILED
+            effect = (
+                EffectStatus.PARTIAL if (proof or partial_proof)
+                else EffectStatus.FAILED)
             if not error:
                 error = (
                     f"процесс завершился без успеха: {process_status.value}")
         else:
-            effect = EffectStatus.PARTIAL if proof else EffectStatus.UNVERIFIED
+            effect = (
+                EffectStatus.PARTIAL if (proof or partial_proof)
+                else EffectStatus.UNVERIFIED)
             if not error:
                 error = (
                     f"процесс завершился без успеха: {process_status.value}")

@@ -315,6 +315,29 @@ def test_intent_redacts_paths_and_metadata_fields(tmp_path):
     assert data["modifying"] is True
 
 
+def test_request_id_is_redacted_and_bounded_in_intent_and_record(tmp_path):
+    journal = OperationJournal(str(tmp_path / "journal"))
+    private = "/private/secret/request-xyz"
+    long_id = "x" * 300
+    intent = OperationIntent(
+        opid="op-req-id", request_id=private, method="convert_project")
+    assert "private" not in intent.request_id
+    assert "secret" not in intent.request_id
+    path = journal.write_intent(intent)
+    raw = open(path, encoding="utf-8").read()
+    assert "private" not in raw
+    assert "secret" not in raw
+    loaded = journal.load_intent("op-req-id")
+    assert loaded is not None and len(loaded.request_id) <= 128
+
+    result = _result("op-req-id", request_id=long_id)
+    record = journal.finish(result, intent=intent)
+    assert len(record.request_id) <= 128
+    assert len(record.manifest["request_id"]) <= 128
+    assert "private" not in open(
+        journal.result_path("op-req-id"), encoding="utf-8").read()
+
+
 def test_journal_operation_dirs_and_custom_clock(tmp_path):
     journal = OperationJournal(
         str(tmp_path / "journal"), clock=lambda: 42.0)

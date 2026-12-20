@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -58,6 +59,8 @@ from .headless import (
     build_run_step_command,
     build_save_as_command,
     build_save_restart_command,
+    check_profile_context,
+    check_profile_processes,
     classify_exit_code,
     decode_output,
     encode_macro_text,
@@ -69,6 +72,7 @@ from .headless import (
     verify_artifact,
     PROJMACROS_WARNING,
 )
+from .headless.errors import cleanup_failure_info
 
 #: Явный режим совместимости для mstarter: процесс не в нашей Job, исход
 #: макроса по коду возврата не доказывается.
@@ -232,6 +236,11 @@ class CLIAdapter:
             self._config.process_factory is None
             and self._config.run_callable is None
         )
+
+    def _effective_platform(self) -> str:
+        if self._config.platform is not None:
+            return self._config.platform
+        return "win32" if self._config.kernel32 is not None else sys.platform
 
     def _resolve_opid(self) -> str:
         factory = self._config.opid_factory
@@ -497,8 +506,16 @@ class CLIAdapter:
         lease_acquired = False
         try:
             try:
+                check_profile_context(
+                    owner_file=config.profile_owner_file,
+                    state_file=config.profile_state_file,
+                )
                 lease.acquire()
                 lease_acquired = True
+                check_profile_processes(
+                    process_lister=config.process_lister,
+                    platform=self._effective_platform(),
+                )
                 if (
                     preflight_path is not None
                     and self._is_real_launch()
@@ -583,19 +600,28 @@ class CLIAdapter:
                                 artifacts=tuple(records),
                             )
             except ProfileBusyError as exc:
+                info = cleanup_failure_info(exc)
                 result = self._not_started_result(
                     opid, method, context or method, str(exc),
-                    warnings=warnings, started=started)
+                    warnings=warnings, started=started,
+                    cleanup=info[0] if info is not None else (
+                        CleanupStatus.NOT_REQUIRED))
             except HeadlessError as exc:
+                info = cleanup_failure_info(exc)
                 result = self._not_started_result(
                     opid, method, context or method, str(exc),
-                    warnings=warnings, started=started)
+                    warnings=warnings, started=started,
+                    cleanup=info[0] if info is not None else (
+                        CleanupStatus.NOT_REQUIRED))
             except BaseException as exc:                           # noqa: BLE001
                 pending = exc
+                info = cleanup_failure_info(exc)
                 result = self._not_started_result(
                     opid, method, context or method,
                     f"{type(exc).__name__}: {exc}",
-                    warnings=warnings, started=started)
+                    warnings=warnings, started=started,
+                    cleanup=info[0] if info is not None else (
+                        CleanupStatus.NOT_REQUIRED))
         finally:
             if result is None:
                 result = self._not_started_result(

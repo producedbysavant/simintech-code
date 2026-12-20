@@ -113,12 +113,13 @@ def main(
             if result.result.process_status is ProcessStatus.CANCELLED:
                 print("\nПрервано пользователем", file=sys.stderr)
                 return 130
-            if result.message and result.result.process_status is not (
-                    ProcessStatus.COMPLETED) and not result.success:
+            if result.message and not result.success:
                 print(result.message, file=sys.stderr)
             code = result.result.returncode
             if code is None:
                 code = 0 if result.success else 1
+            if not result.success and int(code) == 0:
+                code = 1
             print(f"\nЗавершён с кодом {code}")
             return int(code)
         except KeyboardInterrupt:

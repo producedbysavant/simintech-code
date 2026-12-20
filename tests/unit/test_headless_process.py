@@ -302,6 +302,61 @@ def test_normal_exit_creates_job_before_spawn_and_resumes_after_assign():
     assert not any(call[0] == "is_process_alive" for call in kernel.calls)
 
 
+def test_windows_identity_is_captured_while_suspended_before_resume():
+    clock = FakeClock()
+    kernel = FakeKernel32()
+    order = []
+    original_identity = kernel.process_identity
+    original_resume = kernel.resume_process
+
+    def identity(pid):
+        order.append("identity")
+        return original_identity(pid)
+
+    def resume(pid):
+        order.append("resume")
+        return original_resume(pid)
+
+    kernel.process_identity = identity  # type: ignore[assignment]
+    kernel.resume_process = resume  # type: ignore[assignment]
+    process = FakeProcess(exit_code=0)
+    runner = _windows_runner(kernel, FakeFactory(process), clock)
+    outcome = runner.run(_request())
+
+    assert outcome.identity == ProcessIdentity(
+        4242, 12345.0, EXE, "job:0x64")
+    assert order == ["identity", "resume"]
+
+
+def test_unexpected_exception_after_spawn_marks_cleanup_unknown():
+    clock = FakeClock()
+    kernel = FakeKernel32()
+    process = FakeProcess(native_handle=901)
+    kernel.on_terminate_job = lambda: process.finish(1)
+
+    def failing_identity(pid):
+        del pid
+        raise RuntimeError("сбой чтения идентичности")
+
+    runner = ProcessRunner(
+        platform="win32",
+        kernel32=kernel,
+        process_factory=FakeFactory(process),
+        identity_provider=failing_identity,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    with pytest.raises(RuntimeError) as exc:
+        runner.run(_request())
+
+    from simintech_api.headless.errors import cleanup_failure_info
+
+    info = cleanup_failure_info(exc.value)
+    assert info is not None
+    assert info[0] is CleanupStatus.UNKNOWN
+    assert info[1]
+
+
 def test_timeout_terminates_own_job_and_confirms_cleanup():
     clock = FakeClock()
     kernel = FakeKernel32()

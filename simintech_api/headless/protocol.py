@@ -150,6 +150,11 @@ def _limit_text(text: str, limit: int) -> str:
     return text[:limit - 1] + "…"
 
 
+def sanitize_request_id(value: str) -> str:
+    """Обезличить и ограничить `request_id` для журнала и манифеста."""
+    return _limit_text(redact_text(str(value)), 128)
+
+
 def _public_artifacts(
     artifacts: Tuple[ArtifactRecord, ...]
 ) -> Tuple[Dict[str, Any], ...]:
@@ -282,7 +287,7 @@ class OperationManifest:
         manifest = cls(
             protocol_version=PROTOCOL_VERSION,
             opid=_limit_text(result.opid, 128),
-            request_id=_limit_text(result.request_id, 128),
+            request_id=sanitize_request_id(result.request_id),
             revision_before=_limit_text(result.revision_before, 128),
             revision_after=_limit_text(result.revision_after, 128),
             method=_limit_text(result.method, 64),

@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import zlib
@@ -268,6 +269,79 @@ def test_audit_macro_and_project_outputs(tmp_path):
     )
     project_findings = audit_project_outputs(str(project))
     assert any(item.kind == "absolute" for item in project_findings)
+
+
+def test_audit_rejects_relative_traversal_in_macro_and_project(tmp_path):
+    allowed = tmp_path / "txn" / "op"
+    allowed.mkdir(parents=True)
+    for value in (
+            r"..\outside.txt", "../outside.txt",
+            r"sub\..\..\outside.txt"):
+        macro = f'f = createfile("{value}", -1);\n'
+        findings = audit_macro_outputs(macro, allowed_roots=(str(allowed),))
+        assert findings, value
+        assert any(item.kind == "traversal" for item in findings), value
+
+    safe_macro = 'f = createfile("sub/../out.txt", -1);\n'
+    assert audit_macro_outputs(
+        safe_macro, allowed_roots=(str(allowed),)) == ()
+
+    project = tmp_path / "model.xprt"
+    for value in (
+            r"..\outside.txt", "../outside.txt",
+            r"sub\..\..\outside.txt"):
+        project.write_text(
+            "<Header><project><page><object>"
+            "<property><name>FileName</name>"
+            f"<value>`{value}`</value></property>"
+            "</object></page></project></Header>",
+            encoding="utf-8")
+        findings = audit_project_outputs(
+            str(project), allowed_roots=(str(allowed),))
+        assert findings, value
+        assert any(item.kind == "traversal" for item in findings), value
+
+
+def test_stage_does_not_preserve_read_only_and_cleanup_removes_it(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    project = src / "model.prt"
+    project.write_bytes(zlib.compress(b"<Header><project/></Header>"))
+    os.chmod(project, 0o444)
+    try:
+        ws = OperationWorkspace.create(
+            "op-ro-stage", policy=_policy(tmp_path))
+        staged = ws.stage(str(project))
+        target = staged.project_path
+        assert os.stat(target).st_mode & stat.S_IWRITE
+        ws.cleanup()
+        assert not os.path.exists(ws.root)
+    finally:
+        os.chmod(project, 0o644)
+
+    ws2 = OperationWorkspace.create(
+        "op-ro-cleanup", policy=_policy(tmp_path))
+    nested = os.path.join(ws2.root, "tree")
+    os.makedirs(nested)
+    locked = os.path.join(nested, "locked.txt")
+    with open(locked, "w", encoding="utf-8") as handle:
+        handle.write("locked")
+    os.chmod(locked, 0o444)
+    seen_modes = []
+    real_remove = os.remove
+
+    def guarded_remove(path, *args, **kwargs):
+        if os.path.basename(path) == "locked.txt":
+            seen_modes.append(os.stat(path).st_mode & stat.S_IWRITE)
+        return real_remove(path, *args, **kwargs)
+
+    os.remove = guarded_remove
+    try:
+        ws2.cleanup()
+    finally:
+        os.remove = real_remove
+    assert seen_modes and all(seen_modes)
+    assert not os.path.exists(ws2.root)
 
 
 def test_audit_project_detects_absolute_in_zlib_prt(tmp_path):

@@ -23,11 +23,13 @@ from simintech_api.cli_runner import (  # noqa: E402
     CLIResult,
 )
 from simintech_api.headless import (  # noqa: E402
+    CleanupStatus,
     EffectStatus,
     ExecutionLimits,
     HeadlessConfig,
     HeadlessExecutor,
     OperationJournal,
+    ProcessOutcome,
     ProcessStatus,
     RunProjectRequest,
     WorkspacePolicy,
@@ -618,3 +620,72 @@ def test_example_run_to_file_headless_does_not_import_com(
     assert code == 0
     if not before:
         assert "simintech_api.core.com_client" not in sys.modules
+
+
+def test_example_run_to_file_refuses_template_as_output(
+        tmp_path, monkeypatch):
+    _block_subprocess(monkeypatch)
+    module = _example_module("run_to_file")
+    source = _make_source(tmp_path, "template.prt")
+    original = source.read_bytes()
+    factory = FakeFactory()
+    config = _config(tmp_path, factory)
+
+    code = module.main(
+        ["--template", str(source), "--output", str(source),
+         "--timeout", "5"],
+        config=config,
+    )
+
+    assert code == 1
+    assert source.read_bytes() == original
+    assert factory.calls == []
+
+
+def test_example_run_to_file_keeps_existing_output_on_failed_proof(
+        tmp_path, monkeypatch):
+    _block_subprocess(monkeypatch)
+    module = _example_module("run_to_file")
+    source = _make_source(tmp_path, "template.prt")
+    output = tmp_path / "out" / "result.txt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("прежний результат\n", encoding="utf-8")
+    factory = FakeFactory(
+        on_spawn=lambda req: _typed_macro_writer(req, lines=("ЧУЖАЯ",)))
+    config = _config(tmp_path, factory)
+
+    code = module.main(
+        ["--template", str(source), "--output", str(output),
+         "--timeout", "5"],
+        config=config,
+    )
+
+    assert code == 1
+    assert output.read_text(encoding="utf-8") == "прежний результат\n"
+
+
+@pytest.mark.parametrize(
+    "module_name, filename",
+    [("run_macro", "macro.txt"), ("run_pak", "model.pak")],
+)
+def test_examples_return_nonzero_when_cleanup_unconfirmed(
+        tmp_path, capsys, module_name, filename):
+    module = _example_module(module_name)
+    target = tmp_path / filename
+    target.write_text(
+        "initialization\nend;\n" if module_name == "run_macro" else "[Files]\n",
+        encoding="utf-8")
+
+    def unconfirmed(_request):
+        return ProcessOutcome(
+            returncode=0, cleanup_status=CleanupStatus.UNKNOWN,
+            cleanup_error="очистка не подтверждена")
+
+    config = _config(tmp_path, run_callable=unconfirmed)
+    code = module.main([str(target), "--timeout", "5"], config=config)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "очистка не подтверждена" in captured.err.lower() or (
+        "очистк" in captured.err.lower())
+    assert "очистк" in captured.err.lower()

@@ -614,6 +614,16 @@ class ProcessOutcome:
             CleanupStatus.CONFIRMED, CleanupStatus.NOT_REQUIRED)
 
 
+def _mark_cleanup_unknown(exc: BaseException, message: str) -> None:
+    """Отметить исключение после запуска как недоказанную очистку."""
+    try:
+        setattr(exc, "cleanup_status", CleanupStatus.UNKNOWN)
+        setattr(exc, "cleanup_error", message)
+        setattr(exc, "process_started", True)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def _is_cancelled(token: Optional[Any]) -> bool:
     if token is None:
         return False
@@ -792,11 +802,17 @@ class ProcessRunner:
                 assert job is not None
                 assert job.handle is not None
                 job_id = job.job_id
-                self._prepare_windows_process(
+                self._assign_windows_process(
+                    raw, job, request, warnings, state)
+                # Идентичность читается, пока собственный процесс ещё
+                # приостановлен и не успел завершиться или отдать PID
+                # другому процессу.
+                identity = self._capture_identity(raw.pid, job_id)
+                self._resume_windows_process(
                     raw, job, request, warnings, state)
             else:
                 job_id = f"pgid:{int(raw.pid)}"
-            identity = self._capture_identity(raw.pid, job_id)
+                identity = self._capture_identity(raw.pid, job_id)
             pump = BoundedStreamPump(
                 raw.stdout,
                 raw.stderr,
@@ -881,16 +897,17 @@ class ProcessRunner:
             )
             settled = True
             return outcome
-        except BaseException:
-            if (
-                not settled
-                and raw is not None
-                and state["spawned"]
-                and not state["handled"]
-            ):
-                self._emergency_cleanup(
-                    raw, job, identity, request, warnings,
-                    assigned=state["assigned"])
+        except BaseException as exc:
+            if not settled and state["spawned"]:
+                if (raw is not None and not state["handled"]):
+                    self._emergency_cleanup(
+                        raw, job, identity, request, warnings,
+                        assigned=state["assigned"])
+                if not isinstance(exc, (CleanupError, ProcessLaunchError)):
+                    _mark_cleanup_unknown(
+                        exc,
+                        "исключение после запуска процесса: очистка не "
+                        f"подтверждена ({type(exc).__name__})")
             raise
         finally:
             if pump is not None:
@@ -967,7 +984,7 @@ class ProcessRunner:
             return False
         return self._wait_own_suspended_exit(raw, request.terminate_grace_s)
 
-    def _prepare_windows_process(
+    def _assign_windows_process(
         self,
         raw: RawProcess,
         job: JobObject,
@@ -991,7 +1008,8 @@ class ProcessRunner:
                 raise CleanupError(
                     f"не удалось открыть собственный процесс PID {raw.pid} "
                     f"для включения в Job (код {open_error}) и завершить "
-                    f"его; очистка не подтверждена")
+                    f"его; очистка не подтверждена",
+                    cleanup_status=CleanupStatus.UNKNOWN)
             opened_handle = True
         try:
             assigned, assign_error = job.assign(process_handle)
@@ -1006,12 +1024,14 @@ class ProcessRunner:
                     raise CleanupError(
                         f"не удалось включить процесс в Job Object "
                         f"(код {assign_error}) и завершить собственный "
-                        f"приостановленный процесс (код {term_error})")
+                        f"приостановленный процесс (код {term_error})",
+                        cleanup_status=CleanupStatus.UNKNOWN)
                 if not exited:
                     raise CleanupError(
                         f"не удалось включить процесс в Job Object "
                         f"(код {assign_error}); завершение собственного "
-                        f"приостановленного процесса не подтверждено")
+                        f"приостановленного процесса не подтверждено",
+                        cleanup_status=CleanupStatus.UNKNOWN)
                 warnings.append(
                     "процесс не включён в Job; собственный приостановленный "
                     "процесс завершён, запуск отвергнут")
@@ -1020,22 +1040,32 @@ class ProcessRunner:
                     f"(код {assign_error}); запуск отвергнут, собственный "
                     f"приостановленный процесс завершён")
             state["assigned"] = True
-            resumed, resume_error = job.resume(raw.pid)
-            if not resumed:
-                state["handled"] = True
-                _terminated, term_error = job.terminate(1)
-                empty = job.wait_empty(request.terminate_grace_s)
-                if not empty:
-                    raise CleanupError(
-                        f"процесс не возобновлён (код {resume_error}), а "
-                        f"подтвердить исчезновение своей Job не удалось "
-                        f"(код завершения {term_error})")
-                raise ProcessLaunchError(
-                    f"не удалось возобновить процесс после включения в Job "
-                    f"(код {resume_error}); собственная Job завершена")
         finally:
             if opened_handle:
                 self.kernel32.close_handle(process_handle)
+
+    def _resume_windows_process(
+        self,
+        raw: RawProcess,
+        job: JobObject,
+        request: SpawnRequest,
+        warnings: List[str],
+        state: Dict[str, bool],
+    ) -> None:
+        resumed, resume_error = job.resume(raw.pid)
+        if not resumed:
+            state["handled"] = True
+            _terminated, term_error = job.terminate(1)
+            empty = job.wait_empty(request.terminate_grace_s)
+            if not empty:
+                raise CleanupError(
+                    f"процесс не возобновлён (код {resume_error}), а "
+                    f"подтвердить исчезновение своей Job не удалось "
+                    f"(код завершения {term_error})",
+                    cleanup_status=CleanupStatus.UNKNOWN)
+            raise ProcessLaunchError(
+                f"не удалось возобновить процесс после включения в Job "
+                f"(код {resume_error}); собственная Job завершена")
 
     def _wait_own_suspended_exit(
         self, raw: RawProcess, grace_s: float

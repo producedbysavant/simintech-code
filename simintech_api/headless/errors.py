@@ -8,7 +8,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
+
+if TYPE_CHECKING:
+    from .protocol import CleanupStatus
 
 from simintech_api.exceptions import SimInTechError
 
@@ -100,7 +111,56 @@ class OwnershipUnknownError(HeadlessError):
 
 
 class CleanupError(HeadlessError):
-    """Очистка процесса, профиля или временных данных не подтверждена."""
+    """Очистка процесса, профиля или временных данных не подтверждена.
+
+    Для ошибки, поднятой после запуска процесса, несут статус очистки и
+    признак запуска: исполнитель обязан сохранить `unknown`/`incomplete`,
+    не отпускать аренду профиля и записать блокирующий итог в журнал.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        cleanup_status: Optional["CleanupStatus"] = None,
+        cleanup_error: str = "",
+        process_started: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.cleanup_status = cleanup_status
+        self.cleanup_error = cleanup_error or message
+        self.process_started = bool(process_started)
+
+
+def cleanup_failure_info(
+    exc: BaseException,
+) -> Optional[Tuple["CleanupStatus", str]]:
+    """Достать статус недоказанной очистки из исключения исполнителя.
+
+    Явный контракт: `CleanupError` всегда означает недоказанную очистку
+    (по умолчанию `unknown`), а исключение после запуска процесса несёт
+    атрибуты `cleanup_status`, `cleanup_error` и `process_started`.
+    """
+    from .protocol import CleanupStatus
+
+    if isinstance(exc, CleanupError):
+        status: Optional[CleanupStatus] = exc.cleanup_status
+        if status is None:
+            status = CleanupStatus.UNKNOWN
+        return status, exc.cleanup_error or str(exc)
+    raw = getattr(exc, "cleanup_status", None)
+    if not getattr(exc, "process_started", False):
+        return None
+    status = raw if isinstance(raw, CleanupStatus) else None
+    if status is None and isinstance(raw, str):
+        try:
+            status = CleanupStatus(raw)
+        except ValueError:
+            status = None
+    if status is None:
+        return None
+    error = str(getattr(exc, "cleanup_error", "") or str(exc))
+    return status, error
 
 
 class JournalError(HeadlessError):

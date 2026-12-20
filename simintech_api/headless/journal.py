@@ -40,6 +40,7 @@ from .protocol import (
     OperationResult,
     redact_path,
     redact_text,
+    sanitize_request_id,
 )
 from .workspace import default_transaction_root
 
@@ -171,6 +172,8 @@ class OperationIntent:
 
     def __post_init__(self) -> None:
         validate_opid(self.opid)
+        object.__setattr__(
+            self, "request_id", sanitize_request_id(self.request_id))
         sanitized: Dict[str, str] = {}
         for key, value in self.parameters.items():
             key_text = str(key)[:64]
@@ -283,6 +286,8 @@ class JournalRecord:
 
     def __post_init__(self) -> None:
         validate_opid(self.opid)
+        object.__setattr__(
+            self, "request_id", sanitize_request_id(self.request_id))
 
     @classmethod
     def from_result(

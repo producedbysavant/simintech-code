@@ -120,6 +120,8 @@ def main(
             code = result.result.returncode
             if code is None:
                 code = 0 if result.success else 1
+            if not result.success and int(code) == 0:
+                code = 1
             print(f"\nЗавершён с кодом {code}")
             return int(code)
         except KeyboardInterrupt:

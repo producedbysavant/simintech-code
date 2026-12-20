@@ -79,6 +79,8 @@ from .profile import (
     ProfileLease,
     ProfileMutex,
     Win32MutexBackend,
+    check_profile_context,
+    check_profile_processes,
     holder_pid,
     read_owner_state,
 )
@@ -289,6 +291,8 @@ __all__ = [
     "decode_output",
     "find_mmain",
     "format_number",
+    "check_profile_context",
+    "check_profile_processes",
     "holder_pid",
     "read_owner_state",
     "redact_path",

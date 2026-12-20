@@ -266,6 +266,20 @@ def _has_symlink_component(path: str) -> bool:
     return False
 
 
+def _make_writable(path: str) -> None:
+    """Снять признак только для чтения, чтобы копию можно было удалить."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return
+    if mode & stat.S_IWRITE:
+        return
+    try:
+        os.chmod(path, mode | stat.S_IWRITE | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
 def _strip_value(value: str) -> str:
     text = value.strip()
     while len(text) >= 2 and text[0] in "`'\"" and text[-1] == text[0]:
@@ -291,6 +305,29 @@ def _looks_like_absolute_reference(value: str) -> bool:
     if not text or "\n" in text:
         return False
     return is_absolute_path(text)
+
+
+def _looks_like_relative_escape(value: str) -> bool:
+    """Относительный путь с `..`, выходящий выше корня копии проекта."""
+    text = _strip_value(value)
+    if not text or "\n" in text or len(text) > 4096:
+        return False
+    if is_network_path(text) or is_absolute_path(text):
+        return False
+    normalized = text.replace("\\", "/")
+    if "/" not in normalized:
+        return normalized == ".."
+    depth = 0
+    for part in normalized.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if depth == 0:
+                return True
+            depth -= 1
+        else:
+            depth += 1
+    return False
 
 
 def _path_in_any(path: str, roots: Sequence[str]) -> bool:
@@ -459,6 +496,11 @@ def audit_macro_outputs(
             findings.append(OutputFinding(
                 path="", kind="absolute", value=candidate,
                 detail="абсолютный путь вне разрешённого каталога задания"))
+        if _looks_like_relative_escape(raw):
+            findings.append(OutputFinding(
+                path="", kind="traversal", value=raw,
+                detail="относительный путь выходит за разрешённый каталог "
+                       "задания"))
     return tuple(findings)
 
 
@@ -495,6 +537,8 @@ def _text_values_from_xml(text: str) -> Tuple[str, ...]:
         for candidate in candidates:
             cleaned = _strip_value(candidate)
             if _looks_like_absolute_reference(cleaned):
+                values.append(cleaned)
+            elif _looks_like_relative_escape(cleaned):
                 values.append(cleaned)
             elif cleaned:
                 values.extend(_embedded_absolute_refs(cleaned))
@@ -565,6 +609,12 @@ def audit_project_outputs(
             findings.append(OutputFinding(
                 path=project_path, kind="absolute", value=value,
                 detail="абсолютный путь в свойствах проекта вне задания"))
+            continue
+        if _looks_like_relative_escape(value):
+            findings.append(OutputFinding(
+                path=project_path, kind="traversal", value=value,
+                detail="относительный путь в свойствах проекта выходит за "
+                       "каталог задания"))
     return tuple(findings)
 
 
@@ -1193,6 +1243,7 @@ class OperationWorkspace:
                 shutil.copystat(entry.source, target)
             except OSError:
                 pass
+            _make_writable(target)
             fingerprints.append(source_fp)
             copied.append(entry.relative_path)
             if entry.role == "project" and (
@@ -1396,6 +1447,7 @@ class OperationWorkspace:
                 for child in reversed(children):
                     stack.append((child, depth + 1, False))
             else:
+                _make_writable(path)
                 try:
                     os.remove(path)
                 except OSError as exc:

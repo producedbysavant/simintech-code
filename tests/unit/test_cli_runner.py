@@ -38,6 +38,7 @@ from simintech_api.headless import (  # noqa: E402
     build_save_restart_command,
 )
 from simintech_api.headless import profile as profile_mod  # noqa: E402
+from simintech_api.headless.errors import CleanupError  # noqa: E402
 
 
 class FakeBackend:
@@ -668,6 +669,42 @@ def test_run_with_wine_reports_missing_wine(tmp_path, monkeypatch):
 
 
 # ─── Адаптер не запускает subprocess сам ──────────────────────────
+
+def test_adapter_process_cleanup_error_keeps_lease_and_blocks_journal(tmp_path):
+    backend = FakeBackend()
+
+    def fail(_request):
+        raise CleanupError("процесс остался жив")
+
+    cli = _adapter(tmp_path, run_callable=fail, backend=backend)
+    result = cli.run_sync("/exit", timeout=5)
+
+    assert result.success is False
+    assert result.result.cleanup_status in (
+        CleanupStatus.UNKNOWN, CleanupStatus.INCOMPLETE)
+    assert result.result.blocks_new_writes is True
+    assert backend.releases == []
+    journal = OperationJournal(str(tmp_path / "journal"))
+    record = journal.load_record(result.opid)
+    assert record is not None
+    assert record.cleanup_status in ("unknown", "incomplete")
+    assert journal.reconciliation_state().blocks_new_writes is True
+
+
+def test_adapter_preflight_refuses_foreign_mmain(tmp_path):
+    factory = FakeFactory()
+    config = _config(tmp_path, factory)
+    from dataclasses import replace
+
+    config = replace(config, process_lister=lambda: (5555,))
+    cli = CLIAdapter(config=config)
+    result = cli.run_sync("/exit", timeout=5)
+
+    assert result.success is False
+    assert "занят" in result.result.error
+    assert factory.calls == []
+    assert result.result.verified is False
+
 
 def test_cli_runner_has_no_direct_subprocess_usage():
     source = Path(cli_runner.__file__).read_text(encoding="utf-8")

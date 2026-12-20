@@ -305,6 +305,17 @@ def test_public_manifest_is_bounded_by_size():
     assert small.truncated is True
 
 
+def test_manifest_request_id_is_redacted_and_bounded():
+    private = "/private/secret/request-1"
+    long_id = "r" * 300
+    for value in (private, long_id):
+        result = OperationResult(opid="op-req", request_id=value)
+        data = result.public_manifest().to_dict()
+        assert "private" not in data["request_id"]
+        assert "secret" not in data["request_id"]
+        assert len(data["request_id"]) <= 128
+
+
 def test_manifest_from_result_matches_public_manifest():
     result = OperationResult(
         opid="op2",
