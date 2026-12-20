@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -32,6 +33,7 @@ class ProcessStatus(str, Enum):
     """Исход собственного процесса."""
 
     NOT_STARTED = "not_started"
+    UNKNOWN = "unknown"
     COMPLETED = "completed"
     FAILED = "failed"
     TIMED_OUT = "timed_out"
@@ -150,9 +152,24 @@ def _limit_text(text: str, limit: int) -> str:
     return text[:limit - 1] + "…"
 
 
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
 def sanitize_request_id(value: str) -> str:
-    """Обезличить и ограничить `request_id` для журнала и манифеста."""
-    return _limit_text(redact_text(str(value)), 128)
+    """Обезличить и ограничить `request_id` для журнала и манифеста.
+
+    Идентификатор считается непрозрачным: пропускаются только безопасные
+    символы `[A-Za-z0-9._-]` длиной до 128. Всё остальное (пути, пробелы,
+    двоеточия, обратные слэши, длинные строки) заменяется стабильным
+    хешем без раскрытия исходного значения.
+    """
+    text = str(value)
+    if not text:
+        return ""
+    if _SAFE_REQUEST_ID_RE.match(text):
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
+    return f"req-{digest}"
 
 
 def _public_artifacts(

@@ -310,7 +310,7 @@ def _default_process_lister(platform: str) -> Tuple[int, ...]:
     try:
         from simintech_api.utils import processes as _processes
 
-        raw = _processes.get_mmain_pids()
+        raw = _processes.get_mmain_pids_strict()
     except HeadlessError:
         raise
     except Exception as exc:                                   # noqa: BLE001

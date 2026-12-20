@@ -69,7 +69,7 @@ _MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_TREE_DEPTH = 256
 _CHUNK = 1024 * 1024
 
-_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _WIN_ROOT_RE = re.compile(r"^[\\/](?![\\/])")
 _UNC_PREFIX = "\\\\"
 _UNC_DEVICE_PREFIX = "\\\\?\\UNC\\"
@@ -88,6 +88,7 @@ _EMBEDDED_WIN_RE = re.compile(
 _EMBEDDED_UNC_RE = re.compile(r"\\\\[^\s<>`'\"]+")
 _EMBEDDED_POSIX_RE = re.compile(
     r"(?<![\w:/])/(?:[^\s<>`'\"]+/)+[^\s<>`'\"]+")
+_TEXT_TOKEN_RE = re.compile(r"[^\s<>`'\"=;,()\[\]]+")
 
 
 class WorkspaceError(CliValidationError):
@@ -153,8 +154,9 @@ def is_network_path(path: str) -> bool:
 def is_absolute_path(path: str) -> bool:
     """Абсолютный ли путь с точки зрения Windows или текущей ОС.
 
-    Распознаются диск Windows (`C:\\...`, `C:/...`), UNC, корневые пути с
-    ведущим слэшем и обычные абсолютные пути текущей платформы.
+    Распознаются диск Windows (`C:\\...`, `C:/...`), drive-relative пути
+    (`C:...`), UNC, корневые пути с ведущим слэшем и обычные абсолютные пути
+    текущей платформы.
     """
     if not isinstance(path, str):
         return False
@@ -267,11 +269,23 @@ def _has_symlink_component(path: str) -> bool:
 
 
 def _make_writable(path: str) -> None:
-    """Снять признак только для чтения, чтобы копию можно было удалить."""
+    """Снять признак только для чтения у обычного файла копии.
+
+    Ссылки и точки повторной сборки не трогаются: `chmod` по такому пути
+    изменил бы права цели вне каталога задания. Жёсткие ссылки тоже
+    пропускаются, чтобы не ослаблять права файла за пределами копии.
+    """
     try:
-        mode = os.stat(path).st_mode
+        info = os.lstat(path)
     except OSError:
         return
+    if not stat.S_ISREG(info.st_mode):
+        return
+    if getattr(info, "st_nlink", 1) != 1:
+        return
+    if _is_reparse_or_link(path):
+        return
+    mode = info.st_mode
     if mode & stat.S_IWRITE:
         return
     try:
@@ -307,18 +321,45 @@ def _looks_like_absolute_reference(value: str) -> bool:
     return is_absolute_path(text)
 
 
+def _windows_canonical_part(part: str) -> str:
+    """Канонизировать компонент пути по правилам Win32.
+
+    Win32 отбрасывает завершающие пробелы и точки в компоненте, поэтому
+    `.. `, `.. .` и `..` указывают на родительский каталог. Пустой после
+    очистки компонент (`...`, `. `) ведёт себя как текущий каталог.
+    """
+    if part in (".", ".."):
+        return part
+    trimmed = part.rstrip(" .")
+    if trimmed in (".", ".."):
+        return trimmed
+    return trimmed or "."
+
+
 def _looks_like_relative_escape(value: str) -> bool:
-    """Относительный путь с `..`, выходящий выше корня копии проекта."""
+    """Относительный путь с `..`, выходящий выше корня копии проекта.
+
+    Учитываются правила Windows: drive-relative (`C:...`) считается
+    абсолютной ссылкой, NUL и двоеточие в компоненте отвергаются, а
+    завершающие точки и пробелы компонентов (`.. `, `.. .`) снимаются до
+    подсчёта глубины. Длина строки не делает проверку мягче.
+    """
     text = _strip_value(value)
-    if not text or "\n" in text or len(text) > 4096:
+    if not text or "\n" in text:
         return False
+    if "\x00" in text:
+        return True
     if is_network_path(text) or is_absolute_path(text):
         return False
     normalized = text.replace("\\", "/")
-    if "/" not in normalized:
-        return normalized == ".."
+    has_separator = "/" in normalized
     depth = 0
-    for part in normalized.split("/"):
+    for raw_part in normalized.split("/"):
+        if ":" in raw_part:
+            head = raw_part.split(":", 1)[0].rstrip(" .")
+            if has_separator or head in (".", ".."):
+                return True
+        part = _windows_canonical_part(raw_part)
         if part in ("", "."):
             continue
         if part == "..":
@@ -328,6 +369,19 @@ def _looks_like_relative_escape(value: str) -> bool:
         else:
             depth += 1
     return False
+
+
+def _embedded_relative_escapes(text: str) -> Tuple[str, ...]:
+    """Найти относительные выходы `..` внутри произвольного текста."""
+    found: List[str] = []
+    seen: set[str] = set()
+    for match in _TEXT_TOKEN_RE.finditer(text):
+        token = match.group(0).strip("`'\"")
+        if token and _looks_like_relative_escape(token) \
+                and token not in seen:
+            seen.add(token)
+            found.append(token)
+    return tuple(found)
 
 
 def _path_in_any(path: str, roots: Sequence[str]) -> bool:
@@ -496,9 +550,15 @@ def audit_macro_outputs(
             findings.append(OutputFinding(
                 path="", kind="absolute", value=candidate,
                 detail="абсолютный путь вне разрешённого каталога задания"))
+        relative_values: List[str] = []
         if _looks_like_relative_escape(raw):
+            relative_values.append(raw)
+        for token in _embedded_relative_escapes(raw):
+            if token not in relative_values:
+                relative_values.append(token)
+        for value in relative_values:
             findings.append(OutputFinding(
-                path="", kind="traversal", value=raw,
+                path="", kind="traversal", value=value,
                 detail="относительный путь выходит за разрешённый каталог "
                        "задания"))
     return tuple(findings)
@@ -523,6 +583,7 @@ def _text_values_from_xml(text: str) -> Tuple[str, ...]:
         root = ET.fromstring(text)
     except Exception:                                          # noqa: BLE001
         values.extend(find_absolute_references(text))
+        values.extend(_embedded_relative_escapes(text))
         return tuple(values)
     for element in root.iter():
         candidates: List[str] = []
@@ -542,6 +603,7 @@ def _text_values_from_xml(text: str) -> Tuple[str, ...]:
                 values.append(cleaned)
             elif cleaned:
                 values.extend(_embedded_absolute_refs(cleaned))
+                values.extend(_embedded_relative_escapes(cleaned))
     unique: List[str] = []
     seen: set[str] = set()
     for item in values:

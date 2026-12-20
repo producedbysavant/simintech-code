@@ -1380,11 +1380,20 @@ class HeadlessExecutor:
         state: _ExecState,
         message: str,
         *,
-        process_status: ProcessStatus = ProcessStatus.NOT_STARTED,
+        process_status: Optional[ProcessStatus] = None,
         effect_status: EffectStatus = EffectStatus.FAILED,
         publication_status: Optional[PublicationStatus] = None,
         cleanup_status: Optional[CleanupStatus] = None,
     ) -> OperationResult:
+        if process_status is None:
+            if state.outcome is not None:
+                process_status = self._process_status(state.outcome)
+            elif state.process_cleanup_status is not None:
+                # Исключение после запуска: процесс мог работать, но исход
+                # неизвестен; `not_started` здесь был бы неверным.
+                process_status = ProcessStatus.UNKNOWN
+            else:
+                process_status = ProcessStatus.NOT_STARTED
         if publication_status is None:
             publication_status = (
                 PublicationStatus.NOT_PUBLISHED

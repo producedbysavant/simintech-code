@@ -535,3 +535,15 @@ def test_win32_mutex_backend_uses_shared_name_through_kernel32():
         ("CloseHandle", 123),
     ]
     assert profile.Win32MutexBackend(platform="linux").supported() is False
+
+
+def test_default_process_lister_refuses_failed_scan(monkeypatch):
+    from simintech_api.utils import processes as processes_mod
+
+    def fail_scan():
+        raise RuntimeError("все сканеры недоступны")
+
+    monkeypatch.setattr(processes_mod, "get_mmain_pids_strict", fail_scan)
+    with pytest.raises(OwnershipUnknownError) as exc:
+        profile._default_process_lister("win32")
+    assert "не подтверждено" in str(exc.value)

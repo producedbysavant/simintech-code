@@ -316,6 +316,28 @@ def test_manifest_request_id_is_redacted_and_bounded():
         assert len(data["request_id"]) <= 128
 
 
+def test_sanitize_request_id_keeps_safe_and_hashes_unsafe():
+    from simintech_api.headless.protocol import sanitize_request_id
+
+    assert sanitize_request_id("req_7.safe-id") == "req_7.safe-id"
+    assert sanitize_request_id("") == ""
+    unsafe = (
+        "user request with spaces",
+        "folder\\secret\\file",
+        "C:\\Users\\private\\id",
+        "name;rm -rf /",
+        "путь/к/файлу",
+    )
+    for value in unsafe:
+        cleaned = sanitize_request_id(value)
+        assert cleaned.startswith("req-")
+        assert len(cleaned) == 36
+        assert cleaned == sanitize_request_id(value)
+        for fragment in ("secret", "private", "user", "folder", "путь"):
+            assert fragment not in cleaned
+    assert len(sanitize_request_id("r" * 300)) <= 128
+
+
 def test_manifest_from_result_matches_public_manifest():
     result = OperationResult(
         opid="op2",

@@ -39,6 +39,29 @@ def get_mmain_pids() -> Set[int]:
     return pids
 
 
+def get_mmain_pids_strict() -> Set[int]:
+    """PID mmain.exe, отказывая при отказе всех способов сканирования.
+
+    В отличие от `get_mmain_pids`, пустое множество здесь означает только
+    подтверждённый успешный скан без процессов: если ни один из способов
+    (wmic, tasklist, PowerShell) не завершился успешно, поднимается
+    `RuntimeError`, чтобы проверка владения профилем не приняла сбой
+    сканера за отсутствие чужих процессов. Вне Windows: пустое множество.
+    """
+    if sys.platform != "win32":
+        return set()
+    scans = (_scan_wmic(), _scan_tasklist(), _scan_powershell())
+    successful = [item for item in scans if item is not None]
+    if not successful:
+        raise RuntimeError(
+            "ни один способ проверки процессов mmain.exe не завершился "
+            "успешно")
+    pids: Set[int] = set()
+    for item in successful:
+        pids |= item or set()
+    return pids
+
+
 def kill_pids(pids: Iterable[int]) -> None:
     """Принудительно завершить процессы по PID (Windows)."""
     if sys.platform != "win32":
@@ -222,52 +245,70 @@ def terminate_owned_process(
 # ─── Внутренние методы ─────────────────────────────────────────────
 
 
-def _pids_wmic() -> Set[int]:
+def _scan_wmic() -> Optional[Set[int]]:
     try:
-        out = subprocess.run(
+        completed = subprocess.run(
             ["wmic", "process", "where", "name='mmain.exe'", "get", "ProcessId"],
             capture_output=True, text=True, errors="replace", timeout=10,
-        ).stdout
+        )
     except Exception:
-        return set()
+        return None
+    if completed.returncode != 0:
+        return None
     result: Set[int] = set()
-    for line in out.splitlines():
+    for line in (completed.stdout or "").splitlines():
         line = line.strip()
         if line.isdigit():
             result.add(int(line))
     return result
 
 
-def _pids_tasklist() -> Set[int]:
+def _scan_tasklist() -> Optional[Set[int]]:
     try:
-        out = subprocess.run(
+        completed = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq mmain.exe",
              "/FO", "CSV", "/NH"],
             capture_output=True, text=True, errors="replace", timeout=10,
-        ).stdout
+        )
     except Exception:
-        return set()
+        return None
+    if completed.returncode != 0:
+        return None
     result: Set[int] = set()
-    for line in out.splitlines():
+    for line in (completed.stdout or "").splitlines():
         parts = [p.strip().strip('"') for p in line.split(",")]
         if len(parts) >= 2 and parts[1].isdigit():
             result.add(int(parts[1]))
     return result
 
 
-def _pids_powershell() -> Set[int]:
+def _scan_powershell() -> Optional[Set[int]]:
     try:
-        out = subprocess.run(
+        completed = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
              "Get-Process mmain -ErrorAction SilentlyContinue "
              "| Select-Object -ExpandProperty Id"],
             capture_output=True, text=True, errors="replace", timeout=15,
-        ).stdout
+        )
     except Exception:
-        return set()
+        return None
+    if completed.returncode != 0:
+        return None
     result: Set[int] = set()
-    for line in out.splitlines():
+    for line in (completed.stdout or "").splitlines():
         line = line.strip()
         if line.isdigit():
             result.add(int(line))
     return result
+
+
+def _pids_wmic() -> Set[int]:
+    return _scan_wmic() or set()
+
+
+def _pids_tasklist() -> Set[int]:
+    return _scan_tasklist() or set()
+
+
+def _pids_powershell() -> Set[int]:
+    return _scan_powershell() or set()

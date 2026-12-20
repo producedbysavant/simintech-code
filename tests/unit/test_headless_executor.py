@@ -1470,7 +1470,7 @@ def test_process_cleanup_error_keeps_lease_and_blocks_journal(tmp_path):
         source_path=str(source), target_path=str(target),
         opid="op-proc-cleanup", publish=True))
 
-    assert result.process_status is ProcessStatus.NOT_STARTED
+    assert result.process_status is ProcessStatus.UNKNOWN
     assert result.effect_status is EffectStatus.FAILED
     assert result.cleanup_status in (
         CleanupStatus.UNKNOWN, CleanupStatus.INCOMPLETE)

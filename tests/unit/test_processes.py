@@ -202,3 +202,24 @@ def test_terminate_owned_process_confirms_exit(monkeypatch):
 
     monkeypatch.setattr(sys, "platform", "linux")
     assert processes.terminate_owned_process(123, 10.0, exe) is False
+
+
+def test_get_mmain_pids_strict_fails_closed_when_all_scanners_fail(
+        monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(processes, "_scan_wmic", lambda: None)
+    monkeypatch.setattr(processes, "_scan_tasklist", lambda: None)
+    monkeypatch.setattr(processes, "_scan_powershell", lambda: None)
+    with pytest.raises(RuntimeError):
+        processes.get_mmain_pids_strict()
+
+
+def test_get_mmain_pids_strict_uses_successful_scans(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(processes, "_scan_wmic", lambda: None)
+    monkeypatch.setattr(processes, "_scan_tasklist", lambda: set())
+    monkeypatch.setattr(
+        processes, "_scan_powershell", lambda: {101, 202})
+    assert processes.get_mmain_pids_strict() == {101, 202}
+    monkeypatch.setattr(processes, "_scan_powershell", lambda: None)
+    assert processes.get_mmain_pids_strict() == set()

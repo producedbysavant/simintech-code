@@ -1072,6 +1072,7 @@ def test_process_scanners_survive_undecodable_output(monkeypatch):
 
         class _Completed:
             stdout = text
+            returncode = 0
 
         return _Completed()
 

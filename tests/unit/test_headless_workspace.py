@@ -605,3 +605,80 @@ def test_depth_limit_rejects_publish_directory(tmp_path, monkeypatch):
             token="abcdef0123456789")
     assert "глуб" in str(excinfo.value)
     assert not (tmp_path / "out" / "artifact.current.json").exists()
+
+
+def test_audit_rejects_windows_traversal_variants(tmp_path):
+    allowed = tmp_path / "txn" / "op"
+    allowed.mkdir(parents=True)
+    bad = [
+        r"C:..\outside.txt",
+        "C:name",
+        r".. \outside.txt",
+        r".. .\outside.txt",
+        r"a/../.. /outside.txt",
+        "prefix ../outside.txt suffix",
+        "../" * 2000 + "outside.txt",
+        r"..\outside.txt" + "\x00",
+    ]
+    for value in bad:
+        macro = f'f = createfile("{value}", -1);\n'
+        findings = audit_macro_outputs(
+            macro, allowed_roots=(str(allowed),))
+        assert findings, value[:40]
+
+    safe = audit_macro_outputs(
+        'f = createfile("sub/../out.txt", -1);\n',
+        allowed_roots=(str(allowed),))
+    assert safe == ()
+
+
+def test_audit_project_rejects_windows_traversal_and_fallback(tmp_path):
+    allowed = tmp_path / "txn" / "op"
+    allowed.mkdir(parents=True)
+    project = tmp_path / "model.xprt"
+    for value in (
+            r".. \outside.txt", r".. .\outside.txt", "C:name",
+            "prefix ../outside.txt suffix"):
+        project.write_text(
+            "<Header><project><page><object>"
+            "<property><name>FileName</name>"
+            f"<value>{value}</value></property>"
+            "</object></page></project></Header>",
+            encoding="utf-8")
+        findings = audit_project_outputs(
+            str(project), allowed_roots=(str(allowed),))
+        assert findings, value
+        assert any(
+            item.kind in ("traversal", "absolute")
+            for item in findings), value
+
+    project.write_text(
+        "<Header><broken ../outside.txt", encoding="utf-8")
+    fallback = audit_project_outputs(
+        str(project), allowed_roots=(str(allowed),))
+    assert any(item.kind == "traversal" for item in fallback)
+
+
+def test_make_writable_skips_symlink_and_hardlink(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    os.chmod(outside, 0o444)
+    link = tmp_path / "link.txt"
+    hard = tmp_path / "hard.txt"
+    try:
+        try:
+            os.symlink(outside, link)
+        except (OSError, NotImplementedError):
+            link = None
+        try:
+            os.link(outside, hard)
+        except OSError:
+            hard = None
+        if link is not None:
+            workspace_mod._make_writable(str(link))
+            assert not (os.stat(outside).st_mode & stat.S_IWRITE)
+        if hard is not None:
+            workspace_mod._make_writable(str(hard))
+            assert not (os.stat(outside).st_mode & stat.S_IWRITE)
+    finally:
+        os.chmod(outside, 0o644)
