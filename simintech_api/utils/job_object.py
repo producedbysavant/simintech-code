@@ -29,12 +29,15 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
 from typing import Any, Optional, Tuple
 
 #: LimitFlags: завершить процессы job'а при закрытии последнего хэндла.
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 #: Информационный класс JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+#: Информационный класс JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -85,6 +88,21 @@ class _ExtendedLimitInformation(ctypes.Structure):
                 ("JobMemoryLimit", ctypes.c_size_t),
                 ("PeakProcessMemoryUsed", ctypes.c_size_t),
                 ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+class _BasicAccountingInformation(ctypes.Structure):
+    """JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: ActiveProcesses и счётчики."""
+
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", ctypes.c_uint32),
+        ("TotalProcesses", ctypes.c_uint32),
+        ("ActiveProcesses", ctypes.c_uint32),
+        ("TotalTerminatedProcesses", ctypes.c_uint32),
+    ]
 
 
 def assign_kill_on_close(pid: int) -> Tuple[Optional[int], int]:
@@ -310,20 +328,59 @@ def terminate_job(job_handle: int, exit_code: int = 1) -> Tuple[bool, int]:
     return True, 0
 
 
-def wait_for_job_empty(job_handle: int, timeout_s: float) -> bool:
-    """Дождаться исчезновения всех процессов job'а в пределах тайм-аута.
+def job_active_processes(job_handle: int) -> Optional[int]:
+    """Число активных процессов Job по `QueryInformationJobObject`.
 
-    Job-объект сигнализирован, когда в нём не осталось активных процессов.
-    Вне Windows или без хэндла возвращает False: подтвердить нечего.
+    Сигнал `WaitForSingleObject` у Job не доказывает штатное опустошение:
+    он также сигнализируется при срабатывании лимита времени задания,
+    поэтому завершение дерева подтверждается только нулём
+    `ActiveProcesses`. Ошибка или отсутствие API дают `None` (неизвестно).
+    """
+    if sys.platform != "win32":
+        return None
+    if not job_handle:
+        return None
+    kernel32 = _kernel32()
+    query = getattr(kernel32, "QueryInformationJobObject", None)
+    if query is None:
+        return None
+    info = _BasicAccountingInformation()
+    ok = query(
+        job_handle, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+        ctypes.byref(info), ctypes.sizeof(info), None)
+    if not ok:
+        return None
+    return int(info.ActiveProcesses)
+
+
+def wait_for_job_empty(
+    job_handle: int, timeout_s: float, *, clock: Any = None,
+    sleep: Any = None
+) -> bool:
+    """Дождаться нуля `ActiveProcesses` в пределах тайм-аута.
+
+    Ожидание сигнала Job заменено опросом `ActiveProcesses`: сигнал также
+    возникает при лимите времени задания и не означает штатный выход.
+    Вне Windows, без хэндла или при ошибке API возвращает False.
     """
     if sys.platform != "win32":
         return False
     if not job_handle:
         return False
-    timeout_ms = max(0, int(round(float(timeout_s) * 1000)))
-    kernel32 = _kernel32()
-    wait = int(kernel32.WaitForSingleObject(job_handle, timeout_ms))
-    return wait == _WAIT_OBJECT_0
+    clock_fn = clock if clock is not None else time.monotonic
+    sleep_fn = sleep if sleep is not None else time.sleep
+    timeout = max(0.0, float(timeout_s))
+    deadline = float(clock_fn()) + timeout
+    while True:
+        active = job_active_processes(job_handle)
+        if active is None:
+            return False
+        if active == 0:
+            return True
+        remaining = deadline - float(clock_fn())
+        if remaining <= 0:
+            return False
+        sleep_fn(min(0.01, remaining))
 
 
 def open_process_handle(
@@ -476,6 +533,10 @@ def _kernel32() -> Any:
     kernel32.TerminateProcess.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
     kernel32.WaitForSingleObject.restype = ctypes.c_uint32
     kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.QueryInformationJobObject.restype = ctypes.c_int
+    kernel32.QueryInformationJobObject.argtypes = (
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_void_p)
     kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
     kernel32.QueryFullProcessImageNameW.argtypes = (
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_void_p)

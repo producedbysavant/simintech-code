@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import threading
@@ -24,9 +25,41 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from simintech_api.cli_runner import CLIAdapter  # noqa: E402
 from simintech_api.headless import (  # noqa: E402
     HeadlessConfig,
+    HeadlessError,
     ProcessStatus,
+    WorkspacePolicy,
     build_run_project_command,
 )
+
+
+def _same_target(first: Path, second: Path) -> bool:
+    try:
+        if first.exists() and second.exists() and os.path.samefile(
+                first, second):
+            return True
+    except OSError:
+        pass
+    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(
+        os.path.realpath(second))
+
+
+def _validate_outputs(
+    pak: Path,
+    log: Optional[Path],
+    manifest: Optional[Path],
+) -> None:
+    policy = WorkspacePolicy()
+    targets = [(label, path) for label, path in (
+        ("log", log), ("manifest", manifest)) if path is not None]
+    for label, path in targets:
+        policy.validate_target_path(str(path), label=label)
+        if _same_target(path, pak):
+            raise HeadlessError(
+                f"{label} совпадает с файлом пака: запись запрещена")
+    if log is not None and manifest is not None and _same_target(
+            manifest, log):
+        raise HeadlessError(
+            "manifest совпадает с файлом лога: запись запрещена")
 
 
 def _write_manifest(path: Path, result) -> None:
@@ -68,6 +101,16 @@ def main(
 
     if not args.pak.is_file():
         print(f"Файл пака не найден: {args.pak}", file=sys.stderr)
+        return 2
+
+    manifest_path = args.manifest
+    if manifest_path is None and args.log is not None:
+        manifest_path = args.log.with_name(
+            args.log.name + ".manifest.json")
+    try:
+        _validate_outputs(args.pak, args.log, manifest_path)
+    except HeadlessError as exc:
+        print("Назначения вывода отклонены:", exc, file=sys.stderr)
         return 2
 
     cancel = threading.Event()

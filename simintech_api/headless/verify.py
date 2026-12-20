@@ -678,8 +678,10 @@ def verify_result_file(
         except (ValueError, UnicodeDecodeError) as exc:
             return fail(f"повреждённый JSON: {type(exc).__name__}", kind)
         return FileVerification(
-            ok=True, verified=True, kind="json", path=path, size=size,
-            sha256=digest, mtime_ns=mtime_ns, details=base_details)
+            ok=True, verified=False, kind="json", path=path, size=size,
+            sha256=digest, mtime_ns=mtime_ns,
+            error="формат JSON корректен, но расчёт не подтверждён",
+            details=base_details)
     if kind in TEXT_RESULT_KINDS:
         try:
             text = decode_text_bytes(data)

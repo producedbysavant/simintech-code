@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -109,6 +110,25 @@ class PublicationError(WorkspaceError):
 
 class PublicationConflictError(PublicationError):
     """Цель публикации существует или изменилась конкурентно."""
+
+
+class ProjectAuditError(WorkspaceError):
+    """Внешние пути проекта проверить не удалось: запуск запрещён."""
+
+
+#: Итоги анализа внешних путей проекта.
+AUDIT_VERIFIED = "verified"
+AUDIT_FORBIDDEN = "forbidden"
+AUDIT_UNVERIFIABLE = "unverifiable"
+
+
+@dataclass(frozen=True)
+class ProjectAuditResult:
+    """Результат анализа внешних путей: проверено, запрещено или неизвестно."""
+
+    status: str
+    findings: Tuple["OutputFinding", ...] = ()
+    reason: str = ""
 
 
 def default_transaction_root(
@@ -577,88 +597,169 @@ def _embedded_absolute_refs(text: str) -> Tuple[str, ...]:
     return tuple(found)
 
 
-def _text_values_from_xml(text: str) -> Tuple[str, ...]:
+_XML_DECL_RE = re.compile(r"^\s*<\?xml[^>]*\?>", re.IGNORECASE)
+
+
+def _xml_candidate_values(candidate: str) -> Tuple[str, ...]:
+    cleaned = _strip_value(candidate)
+    if not cleaned:
+        return ()
     values: List[str] = []
+    if _looks_like_absolute_reference(cleaned):
+        values.append(cleaned)
+    elif _looks_like_relative_escape(cleaned):
+        values.append(cleaned)
+    else:
+        values.extend(_embedded_absolute_refs(cleaned))
+        values.extend(_embedded_relative_escapes(cleaned))
+    return tuple(values)
+
+
+def _text_values_from_xml(text: str) -> Tuple[Tuple[str, ...], bool]:
+    """Потоково собрать значения XML; второй элемент: разобран ли XML."""
+    values: List[str] = []
+    stripped = _XML_DECL_RE.sub("", text, count=1)
     try:
-        root = ET.fromstring(text)
+        for _event, element in ET.iterparse(
+                io.StringIO(stripped), events=("end",)):
+            candidates: List[str] = []
+            if isinstance(element.tag, str):
+                candidates.append(element.tag)
+            if element.text:
+                candidates.append(element.text)
+            if element.tail:
+                candidates.append(element.tail)
+            candidates.extend(element.attrib.values())
+            for candidate in candidates:
+                values.extend(_xml_candidate_values(candidate))
+            element.clear()
     except Exception:                                          # noqa: BLE001
+        if "\x00" in text:
+            return (), False
+        values = []
         values.extend(find_absolute_references(text))
         values.extend(_embedded_absolute_refs(text))
         values.extend(_embedded_relative_escapes(text))
-        return tuple(values)
-    for element in root.iter():
-        candidates: List[str] = []
-        if isinstance(element.tag, str):
-            candidates.append(element.tag)
-        if element.text:
-            candidates.append(element.text)
-        if element.tail:
-            candidates.append(element.tail)
-        for attr_value in element.attrib.values():
-            candidates.append(attr_value)
-        for candidate in candidates:
-            cleaned = _strip_value(candidate)
-            if _looks_like_absolute_reference(cleaned):
-                values.append(cleaned)
-            elif _looks_like_relative_escape(cleaned):
-                values.append(cleaned)
-            elif cleaned:
-                values.extend(_embedded_absolute_refs(cleaned))
-                values.extend(_embedded_relative_escapes(cleaned))
-    unique: List[str] = []
-    seen: set[str] = set()
-    for item in values:
-        if item not in seen:
-            seen.add(item)
-            unique.append(item)
-    return tuple(unique)
+        return tuple(dict.fromkeys(values)), False
+    return tuple(dict.fromkeys(values)), True
+
+
+def _inflate_prt_bounded(
+    raw: bytes, limit: int
+) -> Tuple[Optional[bytes], str]:
+    if len(raw) < 2 or raw[0] != 0x78 or raw[1] not in (
+            0x01, 0x5E, 0x9C, 0xDA):
+        return None, "файл .prt не имеет признака zlib-формата"
+    decompressor = zlib.decompressobj()
+    chunks: List[bytes] = []
+    total = 0
+    pos = 0
+    pending = b""
+    chunk_size = 64 * 1024
+    while True:
+        if pending:
+            chunk = pending
+            pending = b""
+        elif pos < len(raw):
+            chunk = raw[pos:pos + chunk_size]
+            pos += len(chunk)
+        else:
+            break
+        try:
+            out = decompressor.decompress(chunk, chunk_size)
+        except zlib.error as exc:
+            return None, f"повреждённый .prt: {type(exc).__name__}"
+        total += len(out)
+        if total > limit:
+            return None, f"распакованный .prt больше предела анализа {limit}"
+        if out:
+            chunks.append(out)
+        pending = decompressor.unconsumed_tail
+        if decompressor.eof:
+            break
+    try:
+        tail = decompressor.flush()
+    except zlib.error as exc:
+        return None, f"повреждённый .prt: {type(exc).__name__}"
+    total += len(tail)
+    if total > limit:
+        return None, f"распакованный .prt больше предела анализа {limit}"
+    if tail:
+        chunks.append(tail)
+    if not decompressor.eof:
+        return None, "поток .prt оборван или не завершён"
+    trailing = len(decompressor.unused_data) + len(pending) + (
+        len(raw) - pos)
+    if trailing:
+        return None, "после zlib-потока .prt есть лишние данные"
+    return b"".join(chunks), ""
+
+
+def _read_project_text_result(
+    path: str, max_bytes: Optional[int]
+) -> Tuple[Optional[str], str]:
+    """Прочитать проект как текст или назвать причину, почему нельзя."""
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        return None, f"файл проекта не прочитан: {type(exc).__name__}"
+    limit = max_bytes if max_bytes is not None else _MAX_SCAN_BYTES
+    if info.st_size > limit:
+        return None, (
+            f"размер проекта {info.st_size} больше предела анализа {limit}")
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(limit + 1)
+    except OSError as exc:
+        return None, f"файл проекта не прочитан: {type(exc).__name__}"
+    if len(raw) > limit:
+        return None, f"размер проекта больше предела анализа {limit}"
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix in (".xprt", ".xml", ".pak", ".tbl", ".txt"):
+        try:
+            return decode_text_bytes(raw), ""
+        except UnicodeDecodeError as exc:
+            return None, f"текст проекта не декодирован: {type(exc).__name__}"
+    if suffix == ".prt":
+        inflated, reason = _inflate_prt_bounded(raw, limit)
+        if inflated is None:
+            return None, reason
+        body = inflated
+        if len(inflated) >= 4:
+            declared = int.from_bytes(inflated[:4], "little")
+            if 16 <= declared <= len(inflated):
+                body = inflated[declared:]
+        try:
+            text = decode_text_bytes(body)
+        except UnicodeDecodeError as exc:
+            return None, (
+                f"текст .prt не декодирован: {type(exc).__name__}")
+        if "<" not in text or ">" not in text or "\x00" in text:
+            return None, "из .prt не извлечён XML-текст для анализа путей"
+        return text, ""
+    return None, f"формат {suffix or 'без расширения'} не анализируется"
 
 
 def _read_project_text(path: str, max_bytes: Optional[int]) -> Optional[str]:
     """Прочитать проект как текст, если формат это позволяет."""
-    try:
-        info = os.stat(path)
-    except OSError:
-        return None
-    limit = max_bytes if max_bytes is not None else _MAX_SCAN_BYTES
-    if info.st_size > limit:
-        return None
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(limit)
-    except OSError:
-        return None
-    suffix = os.path.splitext(path)[1].lower()
-    if suffix in (".xprt", ".xml", ".pak", ".tbl", ".txt"):
-        return decode_text_bytes(raw)
-    if suffix == ".prt" and len(raw) >= 2 and raw[0] == 0x78 and raw[1] in (
-            0x01, 0x5E, 0x9C, 0xDA):
-        try:
-            inflated = zlib.decompress(raw)
-        except zlib.error:
-            return None
-        try:
-            text = decode_text_bytes(inflated)
-        except UnicodeDecodeError:
-            return None
-        if "<" in text and ">" in text:
-            return text
-    return None
+    text, _reason = _read_project_text_result(path, max_bytes)
+    return text
 
 
-def audit_project_outputs(
+def audit_project_outputs_result(
     project_path: str,
     *,
     allowed_roots: Sequence[str] = (),
     max_bytes: Optional[int] = None,
-) -> Tuple[OutputFinding, ...]:
-    """Найти абсолютные и сетевые выходы в свойствах проекта до запуска."""
-    text = _read_project_text(project_path, max_bytes)
+) -> ProjectAuditResult:
+    """Проверить внешние пути проекта: verified, forbidden или unverifiable."""
+    text, reason = _read_project_text_result(project_path, max_bytes)
     if text is None:
-        return ()
+        return ProjectAuditResult(AUDIT_UNVERIFIABLE, (), reason)
+    values, parsed = _text_values_from_xml(text)
     allowed_keys = _canonical_roots(allowed_roots)
     findings: List[OutputFinding] = []
-    for value in _text_values_from_xml(text):
+    for value in values:
         if is_network_path(value):
             findings.append(OutputFinding(
                 path=project_path, kind="network", value=value,
@@ -678,7 +779,35 @@ def audit_project_outputs(
                 path=project_path, kind="traversal", value=value,
                 detail="относительный путь в свойствах проекта выходит за "
                        "каталог задания"))
-    return tuple(findings)
+    if findings:
+        return ProjectAuditResult(
+            AUDIT_FORBIDDEN, tuple(findings), "найдены недопустимые пути")
+    if not parsed:
+        suffix = os.path.splitext(project_path)[1].lower()
+        if suffix in (".xprt", ".xml", ".prt"):
+            return ProjectAuditResult(
+                AUDIT_UNVERIFIABLE, (),
+                "XML проекта не разобран для потокового анализа путей")
+    return ProjectAuditResult(AUDIT_VERIFIED, (), "")
+
+
+def audit_project_outputs(
+    project_path: str,
+    *,
+    allowed_roots: Sequence[str] = (),
+    max_bytes: Optional[int] = None,
+) -> Tuple[OutputFinding, ...]:
+    """Найти абсолютные и сетевые выходы в свойствах проекта до запуска.
+
+    Нечитаемый, слишком большой или неразбираемый проект даёт
+    `ProjectAuditError`: неизвестный исход не считается разрешением.
+    """
+    result = audit_project_outputs_result(
+        project_path, allowed_roots=allowed_roots, max_bytes=max_bytes)
+    if result.status == AUDIT_UNVERIFIABLE:
+        raise ProjectAuditError(
+            f"внешние пути проекта проверить не удалось: {result.reason}")
+    return result.findings
 
 
 @dataclass(frozen=True)
@@ -1527,8 +1656,16 @@ def _copy_file_atomic(
     target_path: str,
     *,
     expected_current: Optional[Fingerprint] = None,
+    expected_size: Optional[int] = None,
+    expected_sha256: Optional[str] = None,
 ) -> Fingerprint:
-    """Скопировать файл через временный файл на том же томе и `os.replace`."""
+    """Скопировать файл через временный файл на том же томе и `os.replace`.
+
+    Если проверка до публикации передала ожидаемые размер и SHA-256, они
+    сверяются с источником до копирования и с реально записанными байтами
+    временного файла до `os.replace`: подмена между проверкой и публикацией
+    не меняет цель.
+    """
     if not os.path.isfile(source_path):
         raise PublicationError(
             f"источник публикации не файл: {os.path.basename(source_path)}")
@@ -1537,6 +1674,12 @@ def _copy_file_atomic(
     source_fp = compute_fingerprint(source_path)
     if source_fp.size <= 0:
         raise PublicationError("источник публикации пуст")
+    if expected_size is not None and source_fp.size != int(expected_size):
+        raise SourceChangedError(
+            "источник публикации не совпадает с проверенным размером")
+    if expected_sha256 and source_fp.sha256 != expected_sha256.lower():
+        raise SourceChangedError(
+            "источник публикации не совпадает с проверенным SHA-256")
     target_dir = os.path.dirname(os.path.abspath(target_path)) or "."
     os.makedirs(target_dir, exist_ok=True)
     if _has_symlink_component(target_dir):
@@ -1564,6 +1707,12 @@ def _copy_file_atomic(
         if written != source_fp.size or digest.hexdigest() != source_fp.sha256:
             raise SourceChangedError(
                 "источник публикации изменился во время копирования")
+        if expected_size is not None and written != int(expected_size):
+            raise SourceChangedError(
+                "записанные байты не совпадают с проверенным размером")
+        if expected_sha256 and digest.hexdigest() != expected_sha256.lower():
+            raise SourceChangedError(
+                "записанные байты не совпадают с проверенным SHA-256")
         try:
             shutil.copystat(source_path, tmp_path)
         except OSError:
@@ -1602,6 +1751,8 @@ def publish_file(
     overwrite: bool = False,
     forbidden_roots: Sequence[str] = (),
     allowed_roots: Sequence[str] = (),
+    expected_size: Optional[int] = None,
+    expected_sha256: Optional[str] = None,
 ) -> PublicationResult:
     """Опубликовать один проверенный файл атомарной заменой.
 
@@ -1636,7 +1787,8 @@ def publish_file(
         raise PathPolicyError("цель публикации содержит ссылку или junction")
     replaced = current is not None
     published = _copy_file_atomic(
-        source_path, validated_target, expected_current=current)
+        source_path, validated_target, expected_current=current,
+        expected_size=expected_size, expected_sha256=expected_sha256)
     return PublicationResult(
         path=validated_target,
         fingerprint=published,
@@ -1646,6 +1798,7 @@ def publish_file(
 
 def _directory_manifest(root: str) -> Tuple[bytes, Tuple[str, ...]]:
     entries: List[Dict[str, Any]] = []
+    seen_folded: set[str] = set()
     root_abs = os.path.abspath(root)
     if _is_reparse_or_link(root_abs):
         raise PublicationError(
@@ -1687,9 +1840,32 @@ def _directory_manifest(root: str) -> Tuple[bytes, Tuple[str, ...]]:
                     f"элемент каталога не проверен: "
                     f"{type(exc).__name__}") from exc
             if is_dir:
+                rel_dir = os.path.relpath(path, root_abs).replace("\\", "/")
+                folded_dir = rel_dir.casefold()
+                if (folded_dir == ".publish-manifest.json"
+                        or folded_dir.startswith(".publish-manifest.json/")):
+                    raise PublicationError(
+                        "каталог содержит зарезервированное имя "
+                        ".publish-manifest.json")
+                if folded_dir in seen_folded:
+                    raise PublicationError(
+                        "имена каталога различаются только регистром: "
+                        f"{rel_dir}")
+                seen_folded.add(folded_dir)
                 stack.append((path, depth + 1))
             elif is_file:
                 rel = os.path.relpath(path, root_abs).replace("\\", "/")
+                folded = rel.casefold()
+                if (folded == ".publish-manifest.json"
+                        or folded.startswith(".publish-manifest.json/")):
+                    raise PublicationError(
+                        "источник публикации содержит зарезервированное имя "
+                        ".publish-manifest.json")
+                if folded in seen_folded:
+                    raise PublicationError(
+                        "имена файлов различаются только регистром: "
+                        f"{rel}")
+                seen_folded.add(folded)
                 fp = compute_fingerprint(path, relative_path=rel)
                 entries.append({
                     "relative_path": rel,
@@ -1797,6 +1973,18 @@ def publish_directory(
             handle.write(manifest_payload)
             handle.flush()
             os.fsync(handle.fileno())
+        actual_files: set[str] = set()
+        for dirpath, _dirnames, filenames in os.walk(version_path):
+            for name in filenames:
+                rel_actual = os.path.relpath(
+                    os.path.join(dirpath, name), version_path).replace(
+                        "\\", "/")
+                actual_files.add(rel_actual)
+        expected_files = set(rel_files) | {".publish-manifest.json"}
+        if actual_files != expected_files:
+            raise PublicationError(
+                "комплект опубликованного каталога не совпал с финальным "
+                "манифестом")
         pointer_payload = json.dumps({
             "format": "simintech-headless-publish-pointer/1",
             "version": os.path.basename(version_path),
@@ -1887,6 +2075,8 @@ __all__ = [
     "OutputFinding",
     "PROJECT_SUFFIXES",
     "PathPolicyError",
+    "ProjectAuditError",
+    "ProjectAuditResult",
     "PublicationConflictError",
     "PublicationError",
     "PublicationResult",
@@ -1897,6 +2087,7 @@ __all__ = [
     "WorkspacePolicy",
     "audit_macro_outputs",
     "audit_project_outputs",
+    "audit_project_outputs_result",
     "compute_fingerprint",
     "decode_text_bytes",
     "default_transaction_root",

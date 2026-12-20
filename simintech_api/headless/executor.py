@@ -15,11 +15,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from dataclasses import fields as dataclass_fields, is_dataclass
 from typing import (
     Any,
     Callable,
@@ -55,7 +57,7 @@ from .errors import (
     ReconciliationRequiredError,
     cleanup_failure_info,
 )
-from .journal import OperationIntent, OperationJournal
+from .journal import JournalRecord, OperationIntent, OperationJournal
 from .macros import (
     MacroToken,
     TypedMacroRequest,
@@ -388,6 +390,123 @@ class _ExecState:
     revision_after: str = ""
 
 
+def _fingerprint_value(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        result: Dict[str, Any] = {}
+        for item in dataclass_fields(value):
+            if item.name in ("opid", "request_id", "cancel", "validator"):
+                continue
+            result[item.name] = _fingerprint_value(getattr(value, item.name))
+        return result
+    if isinstance(value, Mapping):
+        return {
+            str(key): _fingerprint_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_fingerprint_value(item) for item in value]
+    if isinstance(value, (bytes, bytearray)):
+        return {"bytes_sha256": hashlib.sha256(bytes(value)).hexdigest()}
+    if isinstance(value, str) and len(value) > 512:
+        return {"text_sha256": hashlib.sha256(
+            value.encode("utf-8", "replace")).hexdigest()}
+    if callable(value):
+        return "<callable>"
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def _request_fingerprint(request: Request) -> str:
+    payload = _fingerprint_value(request)
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _result_from_record(record: JournalRecord) -> OperationResult:
+    """Собрать результат повтора из сохранённого публичного манифеста."""
+    manifest = record.manifest
+    artifacts: List[ArtifactRecord] = []
+    for item in record.artifacts:
+        if not isinstance(item, dict):
+            continue
+        artifacts.append(ArtifactRecord(
+            path=str(item.get("path", "")),
+            role=str(item.get("role", "")),
+            size=int(item.get("size", 0) or 0),
+            sha256=str(item.get("sha256", "")),
+            fresh=bool(item.get("fresh", False)),
+            mtime_ns=(
+                int(item["mtime_ns"])
+                if item.get("mtime_ns") is not None else None),
+        ))
+    expected: List[ArtifactRecord] = []
+    for item in record.expected_artifacts:
+        if not isinstance(item, dict):
+            continue
+        expected.append(ArtifactRecord(
+            path=str(item.get("path", "")),
+            role=str(item.get("role", "")),
+            size=int(item.get("size", 0) or 0),
+            sha256=str(item.get("sha256", "")),
+            fresh=bool(item.get("fresh", False)),
+            mtime_ns=(
+                int(item["mtime_ns"])
+                if item.get("mtime_ns") is not None else None),
+        ))
+
+    def enum_value(enum_cls: Any, raw: Any, default: Any) -> Any:
+        try:
+            return enum_cls(str(raw)) if raw else default
+        except ValueError:
+            return default
+
+    timings_raw = manifest.get("timings") if isinstance(
+        manifest, Mapping) else {}
+    timings_dict = timings_raw if isinstance(timings_raw, Mapping) else {}
+    timings = PhaseTimings(
+        prepare_s=float(timings_dict.get("prepare_s", 0.0) or 0.0),
+        ready_s=float(timings_dict.get("ready_s", 0.0) or 0.0),
+        run_s=float(timings_dict.get("run_s", 0.0) or 0.0),
+        save_s=float(timings_dict.get("save_s", 0.0) or 0.0),
+        exit_s=float(timings_dict.get("exit_s", 0.0) or 0.0),
+        cleanup_s=float(timings_dict.get("cleanup_s", 0.0) or 0.0),
+        total_s=float(timings_dict.get("total_s", 0.0) or 0.0),
+    )
+    warnings = list(record.warnings)
+    warnings.append(
+        "повтор request_id: возвращён результат предыдущей операции "
+        f"{record.opid}")
+    return OperationResult(
+        opid=record.opid,
+        request_id=record.request_id,
+        revision_before=record.revision_before,
+        revision_after=record.revision_after,
+        method=record.method,
+        context=record.context,
+        build=record.build,
+        process_status=enum_value(
+            ProcessStatus, record.process_status, ProcessStatus.NOT_STARTED),
+        effect_status=enum_value(
+            EffectStatus, record.effect_status, EffectStatus.UNVERIFIED),
+        publication_status=enum_value(
+            PublicationStatus, record.publication_status,
+            PublicationStatus.NOT_REQUESTED),
+        cleanup_status=enum_value(
+            CleanupStatus, record.cleanup_status, CleanupStatus.NOT_REQUIRED),
+        pid=record.pid,
+        returncode=record.returncode,
+        timings=timings,
+        expected_artifacts=tuple(expected),
+        artifacts=tuple(artifacts),
+        confirmed_actions=record.confirmed_actions,
+        error=record.error,
+        warnings=tuple(warnings),
+    )
+
+
 def _request_common(
     request: Request,
 ) -> Tuple[
@@ -574,6 +693,33 @@ class HeadlessExecutor:
 
     # ── Публичные методы ──────────────────────────────────────────
 
+    def _check_duplicate_request(
+        self, intent: OperationIntent
+    ) -> Optional[OperationResult]:
+        if not intent.request_id:
+            return None
+        found = self.journal.find_request(intent.request_id)
+        if found is None:
+            return None
+        previous, record = found
+        if previous.request_fingerprint != intent.request_fingerprint:
+            raise CliValidationError(
+                "request_id уже использован с другими параметрами "
+                f"(операция {previous.opid}); измените request_id")
+        if record is None:
+            raise ReconciliationRequiredError(
+                "операция с этим request_id уже начата и не завершена: "
+                "нужна сверка журнала",
+                opid=previous.opid,
+                reason="повтор request_id без итога предыдущей операции")
+        if record.blocks_new_writes:
+            raise ReconciliationRequiredError(
+                "предыдущая операция с этим request_id заблокировала новые "
+                "записи до сверки журнала",
+                opid=previous.opid,
+                reason=record.error or "статус предыдущей операции")
+        return _result_from_record(record)
+
     def run(self, request: Request) -> OperationResult:
         """Выполнить запрос под арендой профиля и журналом."""
         if not isinstance(request, (
@@ -590,6 +736,7 @@ class HeadlessExecutor:
         _, target_name = _request_expected_names(request)
         revision_before = self._pre_revision(source)
         macro_sha, macro_bytes = _request_macro_digest(request)
+        request_fingerprint = _request_fingerprint(request)
         context_name = f"{method}:{source_name}" if source_name else method
         intent = OperationIntent(
             opid=opid,
@@ -606,9 +753,13 @@ class HeadlessExecutor:
             modifying=True,
             macro_sha256=macro_sha,
             macro_bytes=macro_bytes,
+            request_fingerprint=request_fingerprint,
             expected_artifacts=_request_expected_artifacts(request),
             parameters=self._intent_parameters(request),
         )
+        replay = self._check_duplicate_request(intent)
+        if replay is not None:
+            return replay
         state = _ExecState(
             opid=opid,
             request_id=request_id,
@@ -1160,8 +1311,18 @@ class HeadlessExecutor:
         *,
         overwrite: bool,
         original_source: str,
+        expected_size: Optional[int] = None,
+        expected_sha256: str = "",
     ) -> Tuple[PublicationStatus, str, Dict[str, Any]]:
         state.publication_attempted = True
+        if state.outcome is not None and not state.outcome.cleanup_confirmed:
+            state.keep_staged = True
+            return (
+                PublicationStatus.NOT_PUBLISHED,
+                "очистка процесса не подтверждена: публикация отменена, "
+                "рабочая копия сохранена для сверки",
+                {"error": "cleanup_unconfirmed"},
+            )
         try:
             self._recheck_target(target_path, snapshot)
             source_abs = self.policy.validate_read_path(
@@ -1173,6 +1334,8 @@ class HeadlessExecutor:
                 overwrite=overwrite or snapshot is not None,
                 forbidden_roots=(os.path.dirname(source_abs),),
                 allowed_roots=self.policy.allowed_roots,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256,
             )
         except (PublicationError, PathPolicyError, HeadlessError) as exc:
             return (
@@ -1210,17 +1373,30 @@ class HeadlessExecutor:
         state: _ExecState,
         source_path: str,
         relative_name: str,
+        *,
+        expected_size: Optional[int] = None,
+        expected_sha256: str = "",
     ) -> Optional[Fingerprint]:
+        if state.outcome is not None and not state.outcome.cleanup_confirmed:
+            state.keep_staged = True
+            state.extra_warnings.append(
+                "артефакт не сохранён в архив: очистка процесса не "
+                "подтверждена; рабочая копия сохранена для сверки")
+            return None
         try:
             safe = _safe_relative(relative_name, "artifact_name")
             target = os.path.join(
                 self._artifacts_root(), state.opid, *safe.split("/"))
             published = publish_file(
-                source_path, target, overwrite=True)
+                source_path, target, overwrite=True,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256)
             return published.fingerprint
         except (HeadlessError, OSError) as exc:
+            state.keep_staged = True
             state.extra_warnings.append(
-                f"артефакт не сохранён в архив: {type(exc).__name__}")
+                f"артефакт не сохранён в архив: {type(exc).__name__}; "
+                "рабочая копия сохранена для восстановления")
             return None
 
     def _process_status(self, outcome: ProcessOutcome) -> ProcessStatus:
@@ -1280,26 +1456,33 @@ class HeadlessExecutor:
                 "результат опубликован, но очистка не удалась: повторная "
                 "запись не выполняется до сверки")
         artifacts = result.artifacts
-        if (state.workspace is not None and not state.keep_staged
-                and state.workspace_cleanup_status is CleanupStatus.CONFIRMED
-                and artifacts):
-            root_abs = os.path.normcase(os.path.abspath(state.workspace.root))
+        if artifacts:
+            root_abs = (
+                os.path.normcase(os.path.abspath(state.workspace.root))
+                if state.workspace is not None else "")
             kept_records = []
             dropped = 0
             for item in artifacts:
-                item_abs = os.path.normcase(os.path.abspath(item.path))
-                try:
-                    inside = os.path.commonpath([item_abs, root_abs]) == (
-                        root_abs)
-                except ValueError:
-                    inside = False
-                if inside:
+                available = os.path.exists(item.path)
+                in_workspace = False
+                if root_abs:
+                    item_abs = os.path.normcase(os.path.abspath(item.path))
+                    try:
+                        in_workspace = os.path.commonpath(
+                            [item_abs, root_abs]) == root_abs
+                    except ValueError:
+                        in_workspace = False
+                if not available:
+                    dropped += 1
+                elif (in_workspace and not state.keep_staged
+                        and state.workspace_cleanup_status
+                        is CleanupStatus.CONFIRMED):
                     dropped += 1
                 else:
                     kept_records.append(item)
             if dropped:
                 warnings.append(
-                    "артефакты из удалённой рабочей копии не сохранены: "
+                    "артефакты недоступны после очистки: "
                     f"{dropped}")
                 artifacts = tuple(kept_records)
         timings = replace(
@@ -1327,6 +1510,16 @@ class HeadlessExecutor:
         if state.workspace is None:
             state.workspace_cleanup_status = CleanupStatus.NOT_REQUIRED
             state.workspace_cleanup_done = True
+            return
+        if state.outcome is not None and not state.outcome.cleanup_confirmed:
+            state.keep_staged = True
+            state.extra_warnings.append(
+                "очистка процесса не подтверждена: рабочая копия сохранена "
+                "для сверки")
+            state.workspace_cleanup_status = CleanupStatus.NOT_REQUIRED
+            state.workspace_cleanup_done = True
+            state.workspace_cleanup_seconds = max(
+                0.0, float(self.config.clock()) - started)
             return
         if state.keep_staged:
             state.workspace_cleanup_status = CleanupStatus.NOT_REQUIRED
@@ -1645,7 +1838,9 @@ class HeadlessExecutor:
                 pub_status, pub_error, pub_info = self._publish(
                     state, staged_output, target_path, snapshot,
                     overwrite=overwrite,
-                    original_source=source_abs)
+                    original_source=source_abs,
+                    expected_size=verification.size,
+                    expected_sha256=verification.sha256)
                 publication = pub_status
                 if pub_error:
                     error = f"{error}; {pub_error}" if error else pub_error
@@ -1669,7 +1864,9 @@ class HeadlessExecutor:
             if effect is EffectStatus.VERIFIED:
                 archived = self._archive_artifact(
                     state, staged_output,
-                    os.path.basename(target_path))
+                    os.path.basename(target_path),
+                    expected_size=verification.size,
+                    expected_sha256=verification.sha256)
                 if archived is not None:
                     output_path = archived.path
                     artifacts = [
@@ -1976,7 +2173,9 @@ class HeadlessExecutor:
                 pub_status, pub_error, pub_info = self._publish(
                     state, workspace_output, publish_target, snapshot,
                     overwrite=overwrite,
-                    original_source=os.path.abspath(request.source_path))
+                    original_source=os.path.abspath(request.source_path),
+                    expected_size=artifact_check.size,
+                    expected_sha256=artifact_check.sha256)
                 publication = pub_status
                 if pub_error:
                     error = f"{error}; {pub_error}" if error else pub_error
@@ -2007,7 +2206,9 @@ class HeadlessExecutor:
             if effect is EffectStatus.VERIFIED and artifact_check.ok:
                 archived = self._archive_artifact(
                     state, workspace_output, workspace_output.split(
-                        os.sep)[-1])
+                        os.sep)[-1],
+                    expected_size=artifact_check.size,
+                    expected_sha256=artifact_check.sha256)
                 if archived is not None:
                     output_path = archived.path
                     artifacts = [
@@ -2024,7 +2225,9 @@ class HeadlessExecutor:
             if os.path.basename(output_path) == marker_name:
                 marker_name = "meta-marker.txt"
             archived_marker = self._archive_artifact(
-                state, workspace_marker, marker_name)
+                state, workspace_marker, marker_name,
+                expected_size=marker_check.size,
+                expected_sha256=marker_check.sha256)
             if archived_marker is not None:
                 artifacts = [
                     item for item in artifacts if item.role != "marker"
@@ -2039,7 +2242,9 @@ class HeadlessExecutor:
                 if os.path.basename(output_path) == manifest_name:
                     manifest_name = "meta-inputs.json"
                 archived_manifest = self._archive_artifact(
-                    state, workspace_manifest, manifest_name)
+                    state, workspace_manifest, manifest_name,
+                    expected_size=manifest_check.size,
+                    expected_sha256=manifest_check.sha256)
                 if archived_manifest is not None:
                     artifacts = [
                         item for item in artifacts
@@ -2272,7 +2477,9 @@ class HeadlessExecutor:
                 f"процесс завершился без успеха: {process_status.value}")
         if effect is EffectStatus.VERIFIED and output_path:
             archived = self._archive_artifact(
-                state, output_path, os.path.basename(output_path))
+                state, output_path, os.path.basename(output_path),
+                expected_size=artifact_check.size,
+                expected_sha256=artifact_check.sha256)
             if archived is not None:
                 output_path = archived.path
                 artifacts = [
@@ -2380,7 +2587,10 @@ class HeadlessExecutor:
             if check.ok and check.verified:
                 verified_outputs += 1
                 actions.append("run_project_file:output_verified")
-                archived = self._archive_artifact(state, target, rel)
+                archived = self._archive_artifact(
+                    state, target, rel,
+                    expected_size=check.size,
+                    expected_sha256=check.sha256)
                 artifact_path = target
                 size = check.size
                 sha = check.sha256
@@ -2395,13 +2605,18 @@ class HeadlessExecutor:
                     mtime_ns=mtime, fresh=True))
             elif check.error:
                 errors.append(f"{rel}: {check.error}")
+            else:
+                errors.append(f"{rel}: результат не подтверждён")
+        validator = request.validator
+        validator_declared = validator is not None
         validator_confirmed = False
-        if request.validator is not None:
+        validator_failed = False
+        if validator is not None:
             probe_path = (
                 resolved_outputs[0][1] if resolved_outputs
                 else staged.project_path)
             try:
-                validated = bool(request.validator(probe_path))
+                validated = bool(validator(probe_path))
             except Exception as exc:                           # noqa: BLE001
                 validated = False
                 errors.append(
@@ -2409,18 +2624,32 @@ class HeadlessExecutor:
             if validated:
                 validator_confirmed = True
                 actions.append("run_project_file:validator_confirmed")
+            else:
+                validator_failed = True
+                if not any("валидатор" in item for item in errors):
+                    errors.append("валидатор не подтвердил результат")
         expected_outputs = len(resolved_outputs)
         all_outputs_verified = (
             expected_outputs > 0
             and verified_outputs == expected_outputs)
         partial_outputs = (
             0 < verified_outputs < expected_outputs)
-        if expected_outputs:
-            proof = all_outputs_verified
-            partial_proof = partial_outputs
-        else:
-            proof = validator_confirmed
-            partial_proof = False
+        time_required = request.end_time is not None
+        if time_required and not validator_confirmed and not validator_failed:
+            errors.append(
+                "достигнутое время не подтверждено: для расчёта с end_time "
+                "нужен валидатор или итоговый маркер модели")
+        declared_checks_ok = (
+            (expected_outputs == 0 or all_outputs_verified)
+            and (not validator_declared or validator_confirmed)
+            and (not time_required or validator_confirmed)
+        )
+        has_declared_evidence = expected_outputs > 0 or validator_declared
+        proof = declared_checks_ok and has_declared_evidence
+        partial_proof = partial_outputs and not validator_failed
+        partial_evidence = (
+            (partial_outputs or all_outputs_verified)
+            and not validator_failed)
         error = "; ".join(errors)
         effect = EffectStatus.UNVERIFIED
         if source_changed:
@@ -2442,7 +2671,7 @@ class HeadlessExecutor:
         elif process_status in (
                 ProcessStatus.FAILED, ProcessStatus.CRASHED):
             effect = (
-                EffectStatus.PARTIAL if (proof or partial_proof)
+                EffectStatus.PARTIAL if partial_evidence
                 else EffectStatus.FAILED)
             if not error:
                 error = (

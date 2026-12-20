@@ -440,7 +440,9 @@ def test_verify_result_xml_json_pak(tmp_path):
 
     good_json = tmp_path / "data.json"
     good_json.write_text(json.dumps({"a": 1}), encoding="utf-8")
-    assert verify_result_file(str(good_json)).verified is True
+    json_check = verify_result_file(str(good_json))
+    assert json_check.ok is True
+    assert json_check.verified is False
     bad_json = tmp_path / "bad.json"
     bad_json.write_text("{broken", encoding="utf-8")
     assert not verify_result_file(str(bad_json)).ok

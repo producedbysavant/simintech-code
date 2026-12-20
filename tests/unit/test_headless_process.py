@@ -1112,3 +1112,42 @@ def test_unexpected_exception_after_assign_terminates_own_job():
     assert ("terminate_job", 100, 1) in kernel.calls
     assert 100 in kernel.closed
     assert process.closed is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX pipes test")
+def test_posix_timeout_does_not_block_on_descendant_holding_pipe(tmp_path):
+    import pathlib
+    import signal
+    import time as _time
+
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import pathlib, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import time; time.sleep(20)'], start_new_session=True)\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+    )
+    runner = ProcessRunner(platform="linux")
+    started = _time.monotonic()
+    try:
+        outcome = runner.run(SpawnRequest(
+            argv=(sys.executable, "-c", script),
+            timeout_s=0.35,
+            poll_interval_s=0.02,
+            terminate_grace_s=0.08,
+        ))
+    finally:
+        try:
+            pid = int(pathlib.Path(pid_file).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pid = 0
+        if pid > 0:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    elapsed = _time.monotonic() - started
+    assert elapsed < 1.2
+    assert outcome.cleanup_status is CleanupStatus.CONFIRMED
+    assert outcome.stdout_truncated is True
+    assert any("не завершилось" in item for item in outcome.warnings)

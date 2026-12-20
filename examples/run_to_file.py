@@ -82,10 +82,23 @@ def expected_lines(
     return tuple(lines)
 
 
+def _same_target(first: Path, second: Path) -> bool:
+    try:
+        if first.exists() and second.exists() and os.path.samefile(
+                first, second):
+            return True
+    except OSError:
+        pass
+    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(
+        os.path.realpath(second))
+
+
 def _write_manifest(path: Path, result) -> None:
     manifest = result.public_manifest()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(manifest.to_json(indent=2) + "\n", encoding="utf-8")
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(manifest.to_json(indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def _run_headless(
@@ -106,11 +119,20 @@ def _run_headless(
     else:
         engine_config = config
     try:
-        engine_config.effective_policy().validate_target_path(
+        policy = engine_config.effective_policy()
+        policy.validate_target_path(
             str(output),
             forbidden_roots=(str(template.resolve().parent),),
             label="output",
         )
+        if manifest is not None:
+            policy.validate_target_path(str(manifest), label="manifest")
+            if _same_target(manifest, template):
+                raise HeadlessError(
+                    "manifest совпадает с файлом шаблона: запись запрещена")
+            if _same_target(manifest, output):
+                raise HeadlessError(
+                    "manifest совпадает с выходным файлом: запись запрещена")
     except HeadlessError as exc:
         print("Сценарий не подтверждён:", exc, file=sys.stderr)
         return 1

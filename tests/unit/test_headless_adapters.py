@@ -157,7 +157,8 @@ def _binary_prt() -> bytes:
     header[0:4] = (135).to_bytes(4, "little")
     header[6:8] = b"\x01\x01"
     header[8] = 1
-    return zlib.compress(bytes(header), 9)
+    return zlib.compress(
+        bytes(header) + b"<Header><project><page/></project></Header>", 9)
 
 
 def _make_source(tmp_path, name="model.prt"):
@@ -277,7 +278,8 @@ def test_adapter_save_as_verifies_fresh_artifact(tmp_path):
     out = tmp_path / "out.xprt"
 
     def on_spawn(_request):
-        out.write_text("<Header><project/></Header>", encoding="utf-8")
+        out.write_text(
+            "<Header><project><page/></project></Header>", encoding="utf-8")
 
     factory = FakeFactory(on_spawn=on_spawn)
     cli = CLIAdapter(config=_config(tmp_path, factory))
@@ -689,3 +691,68 @@ def test_examples_return_nonzero_when_cleanup_unconfirmed(
     assert "очистка не подтверждена" in captured.err.lower() or (
         "очистк" in captured.err.lower())
     assert "очистк" in captured.err.lower()
+
+
+def test_adapter_save_as_refuses_preexisting_future_target(tmp_path):
+    out = tmp_path / "out.xprt"
+    out.write_text("broken", encoding="utf-8")
+    future = time.time_ns() + 3600 * 1_000_000_000
+    os.utime(out, ns=(future, future))
+    factory = FakeFactory()
+    cli = CLIAdapter(config=_config(tmp_path, factory))
+
+    result = cli.save_as("model.prt", str(out))
+
+    assert factory.calls == []
+    assert result.success is False
+    assert result.result.process_status is ProcessStatus.NOT_STARTED
+    assert result.verified is False
+    assert out.read_text(encoding="utf-8") == "broken"
+
+
+def test_adapter_save_as_overwrite_does_not_trust_future_mtime(tmp_path):
+    out = tmp_path / "out.xprt"
+    out.write_text("broken", encoding="utf-8")
+    future = time.time_ns() + 3600 * 1_000_000_000
+    os.utime(out, ns=(future, future))
+    factory = FakeFactory()
+    config = _config(tmp_path, factory)
+    from dataclasses import replace
+
+    cli = CLIAdapter(config=replace(config, overwrite=True))
+    result = cli.save_as("model.prt", str(out))
+
+    assert result.verified is False
+    assert result.result.effect_status is EffectStatus.UNVERIFIED
+    assert out.read_text(encoding="utf-8") == "broken"
+
+
+def test_example_run_to_file_refuses_manifest_equal_to_template(
+        tmp_path, monkeypatch):
+    _block_subprocess(monkeypatch)
+    module = _example_module("run_to_file")
+    source = _make_source(tmp_path, "template.prt")
+    before = source.read_bytes()
+    factory = FakeFactory()
+    code = module.main(
+        ["--template", str(source), "--manifest", str(source),
+         "--output", str(tmp_path / "out" / "result.txt")],
+        config=_config(tmp_path, factory),
+    )
+    assert code == 1
+    assert source.read_bytes() == before
+    assert factory.calls == []
+
+
+def test_example_run_macro_refuses_log_equal_to_macro(tmp_path, capsys):
+    module = _example_module("run_macro")
+    macro = tmp_path / "macro.txt"
+    original = "initialization\nend;\n"
+    macro.write_text(original, encoding="utf-8")
+    code = module.main(
+        [str(macro), "--log", str(macro)],
+        config=_config(tmp_path, run_callable=lambda request: None),
+    )
+    assert code == 2
+    assert macro.read_text(encoding="utf-8") == original
+    assert "отклонены" in capsys.readouterr().err

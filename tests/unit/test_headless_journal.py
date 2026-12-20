@@ -350,3 +350,40 @@ def test_journal_operation_dirs_and_custom_clock(tmp_path):
     assert state.blocks_new_writes is False
     assert state.auto_retry_allowed is True
     assert journal.list_opids() == ("op-ok",)
+
+
+def test_concurrent_begin_same_opid_writes_intent_once(tmp_path):
+    import threading
+
+    root = str(tmp_path / "journal")
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def worker(index):
+        journal = OperationJournal(root)
+        barrier.wait(timeout=5.0)
+        try:
+            journal.begin(OperationIntent(
+                opid="op-race", method="run_macro", context=f"w{index}"))
+        except Exception as exc:                               # noqa: BLE001
+            outcomes.append(("error", exc))
+        else:
+            outcomes.append(("ok", None))
+
+    threads = [
+        threading.Thread(target=worker, args=(index,))
+        for index in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert [item[0] for item in outcomes].count("ok") == 1
+    errors = [item[1] for item in outcomes if item[0] == "error"]
+    assert len(errors) == 1
+    from simintech_api.headless.errors import ReconciliationRequiredError
+
+    assert isinstance(errors[0], (JournalError, ReconciliationRequiredError))
+    loaded = OperationJournal(root).load_intent("op-race")
+    assert loaded is not None
+    assert loaded.context in ("w0", "w1")

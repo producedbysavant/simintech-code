@@ -9,10 +9,11 @@
 
 Аргументы и текст команд разбираются до выбора среды. Справка
 (`simintech-cli --help`, `simintech-cli help`) и локальные команды не требуют
-Windows, COM и comtypes: COMClient создаётся только для COM-маршрута
-(COM-команда или интерактивный режим). Явный выбор среды: `--backend` или
-переменная SIMINTECH_CLI_BACKEND (`auto`, `com`, `cli`, `file`); `file` и
-`cli` безопасно отказывают COM-команде до создания клиента.
+Windows, COM и comtypes. Явный выбор среды: `--backend` или переменная
+SIMINTECH_CLI_BACKEND (`auto`, `com`, `cli`, `file`). Без явного выбора
+действует переходный `com` ради совместимости; явный `auto` строгий и не
+создаёт COMClient: команды, требующие COM, отклоняются до любых обращений.
+`file` и `cli` также безопасно отказывают COM-команде.
 """
 
 from __future__ import annotations
@@ -51,6 +52,14 @@ def _build_com_agent(silent_mode: bool) -> SimInTechAgent:
     return SimInTechAgent(client=client, auto_connect=False)
 
 
+def _refuse_strict_auto() -> None:
+    print(
+        "simintech-cli: исполнитель 'auto' строгий и не создаёт COM-клиент; "
+        "COM-команда отклонена до запуска. Для явной совместимости задайте "
+        "--backend com, для испытательного CLI: --backend cli.",
+        file=sys.stderr)
+
+
 def _refuse_backend(backend: str) -> int:
     if backend == "file":
         print("simintech-cli: исполнитель 'file' работает только с локальными "
@@ -79,15 +88,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--backend", default=None,
-        help="исполнитель: auto (по умолчанию), com, cli или file; "
-             "также задаётся переменной SIMINTECH_CLI_BACKEND",
+        help="исполнитель: com (по умолчанию, переходная совместимость), "
+             "auto (строгий, без COM), cli или file; также задаётся "
+             "переменной SIMINTECH_CLI_BACKEND",
     )
     args = parser.parse_args(argv)
 
     backend_raw = args.backend
     if backend_raw is None:
-        backend_raw = os.environ.get("SIMINTECH_CLI_BACKEND", "auto")
-    backend = (backend_raw or "auto").strip().lower()
+        backend_raw = os.environ.get("SIMINTECH_CLI_BACKEND", "com")
+    backend = (backend_raw or "com").strip().lower()
     if backend not in _BACKENDS:
         print(f"simintech-cli: неизвестный исполнитель '{backend_raw}'. "
               f"Допустимы: {', '.join(_BACKENDS)}.", file=sys.stderr)
@@ -103,6 +113,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         agent = SimInTechAgent(client=None, auto_connect=False,
                                backend=backend)
         return _run_batch(agent, commands)
+
+    if backend == "auto":
+        if not commands:
+            return _run_interactive(SimInTechAgent(
+                client=None, auto_connect=False, backend="auto"))
+        _refuse_strict_auto()
+        return 2
 
     if backend in ("file", "cli"):
         return _refuse_backend(backend)

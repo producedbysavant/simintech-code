@@ -103,9 +103,33 @@ def _as_int(text: str, default: int = 0) -> int:
         return default
 
 
+def _local_tag(elem: Any) -> str:
+    tag = getattr(elem, "tag", None)
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _children_local(elem: Any, tag: str) -> list[Any]:
+    """Дочерние элементы по локальному имени без учёта пространств имён."""
+    wanted = tag.lower()
+    if elem is None:
+        return []
+    return [
+        child for child in list(elem)
+        if _local_tag(child).lower() == wanted
+    ]
+
+
+def _child_local(elem: Any, tag: str) -> Any:
+    children = _children_local(elem, tag)
+    return children[0] if children else None
+
+
 def _field(elem: Any, tag: str, default: str = "") -> str:
     """Текст дочернего элемента с удалением кавычек обеих конвенций."""
-    val = elem.findtext(tag, default)
+    child = _child_local(elem, tag)
+    val = getattr(child, "text", None) if child is not None else None
     return _strip_quotes(val) if val else default
 
 
@@ -159,11 +183,11 @@ class SignalDatabase:
         tree = ET.parse(str(xml_path))
         root = tree.getroot()
 
-        database = root.find("database")
+        database = _child_local(root, "database")
         if database is None:
             database = root
 
-        for cat_elem in database.findall("category"):
+        for cat_elem in _children_local(database, "category"):
             cat_name = _field(cat_elem, "name")
             cat_template = _field(cat_elem, "nametemplate")
 
@@ -171,20 +195,20 @@ class SignalDatabase:
 
             # <signalstemplate> - прототип сигналов категории (см. CategoryInfo),
             # поэтому он читается, но в _signal_map не попадает.
-            tmpl_elem = cat_elem.find("signalstemplate")
+            tmpl_elem = _child_local(cat_elem, "signalstemplate")
             if tmpl_elem is not None:
                 cat.template_signals = [
                     _signal_from_element(elem, cat_name, "", "")
-                    for elem in tmpl_elem.findall("data")
+                    for elem in _children_local(tmpl_elem, "data")
                 ]
 
-            for group_elem in cat_elem.findall("group"):
+            for group_elem in _children_local(cat_elem, "group"):
                 group_name = _field(group_elem, "name")
                 group = GroupInfo(name=group_name, category=cat_name)
 
-                signals_elem = group_elem.find("signals")
+                signals_elem = _child_local(group_elem, "signals")
                 if signals_elem is not None:
-                    for signal_elem in signals_elem.findall("data"):
+                    for signal_elem in _children_local(signals_elem, "data"):
                         sig_name = _field(signal_elem, "name")
                         sig = _signal_from_element(
                             signal_elem, cat_name, group_name, sig_name)
@@ -467,6 +491,27 @@ def _validate_sdb_artifact(path: Path) -> SignalDatabase:
             f"XML не разобран: {type(exc).__name__}: {exc}") from exc
     if not database_obj.is_loaded:
         raise ValueError("XML не загружен в модель БД")
+    if len(database_obj.categories) != len(categories):
+        raise ValueError(
+            "XML базы сигналов: категории потеряны при разборе "
+            f"({len(categories)} в XML, {len(database_obj.categories)} "
+            "загружено)")
+    for source_cat, parsed_cat in zip(categories, database_obj.categories):
+        source_groups = _children_local(source_cat, "group")
+        if len(source_groups) != len(parsed_cat.groups):
+            raise ValueError(
+                "XML базы сигналов: группы потеряны при разборе категории "
+                f"{parsed_cat.name!r}")
+        for source_group, parsed_group in zip(
+                source_groups, parsed_cat.groups):
+            signals_elem = _child_local(source_group, "signals")
+            expected_signals = len(
+                _children_local(signals_elem, "data")
+            ) if signals_elem is not None else 0
+            if expected_signals != len(parsed_group.signals):
+                raise ValueError(
+                    "XML базы сигналов: сигналы потеряны при разборе группы "
+                    f"{parsed_group.name!r}")
     return database_obj
 
 

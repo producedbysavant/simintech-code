@@ -9,3 +9,14 @@ title = "simintech: секреты во всей истории"
 
 [extend]
 useDefault = true
+
+# Точечное исключение ложных срабатываний generic-api-key: синтетические
+# литералы параметра token= в тестах публикации каталога (не секреты, а
+# фиксированные тестовые строки). Исключение ограничено одним файлом и
+# точными значениями, а не отключением правила.
+[[allowlists]]
+description = "Синтетические тестовые token= в test_headless_workspace.py"
+paths = ['''tests/unit/test_headless_workspace\.py$''']
+regexTarget = "secret"
+regexes = ['''^(?:0123456789abcdef|1111111111111111|2222222222222222|1234567890abcdef|abcdef0123456789)$''']
+condition = "AND"

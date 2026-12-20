@@ -70,6 +70,8 @@ from .headless import (
     validate_path_arg,
     validate_positive_number,
     verify_artifact,
+    verify_result_file,
+    compute_fingerprint,
     PROJMACROS_WARNING,
 )
 from .headless.errors import cleanup_failure_info
@@ -504,6 +506,7 @@ class CLIAdapter:
         outcome: Optional[ProcessOutcome] = None
         pending: Optional[BaseException] = None
         lease_acquired = False
+        pre_artifacts: dict[str, Tuple[int, str]] = {}
         try:
             try:
                 check_profile_context(
@@ -516,7 +519,22 @@ class CLIAdapter:
                     process_lister=config.process_lister,
                     platform=self._effective_platform(),
                 )
-                if (
+                refused_target = ""
+                for artifact_path, _role in artifact_specs:
+                    if not os.path.exists(artifact_path):
+                        continue
+                    if not config.overwrite:
+                        refused_target = artifact_path
+                        break
+                    fp = compute_fingerprint(artifact_path)
+                    pre_artifacts[artifact_path] = (fp.size, fp.sha256)
+                if refused_target:
+                    result = self._not_started_result(
+                        opid, method, context or method,
+                        "целевой файл уже существует: перезапись не "
+                        f"запрошена ({os.path.basename(refused_target)})",
+                        warnings=warnings, started=started)
+                elif (
                     preflight_path is not None
                     and self._is_real_launch()
                     and not Path(preflight_path).exists()
@@ -563,30 +581,81 @@ class CLIAdapter:
                         records: list[ArtifactRecord] = []
                         extra_warnings: list[str] = []
                         for artifact_path, role in artifact_specs:
-                            check = verify_artifact(
-                                artifact_path,
-                                role=role,
-                                not_before_ns=int(not_before_ns),
-                                deadline_s=(
-                                    config.limits.artifact_read_timeout_s),
-                                clock=config.clock,
-                                sleep=config.sleep,
-                                poll_interval_s=(
-                                    config.limits.artifact_poll_interval_s),
-                            )
-                            if check.ok and check.fresh:
+                            suffix = os.path.splitext(
+                                artifact_path)[1].lower().lstrip(".")
+                            previous = pre_artifacts.get(artifact_path)
+                            if role == "restart_file":
+                                check_ok = True
+                                check_size = 0
+                                check_sha = ""
+                                check_mtime = None
+                                check_error = ""
+                                artifact_check = verify_artifact(
+                                    artifact_path,
+                                    role=role,
+                                    not_before_ns=int(not_before_ns),
+                                    deadline_s=(
+                                        config.limits.artifact_read_timeout_s),
+                                    clock=config.clock,
+                                    sleep=config.sleep,
+                                    poll_interval_s=(
+                                        config.limits.artifact_poll_interval_s),
+                                )
+                                if artifact_check.ok and artifact_check.fresh:
+                                    if previous is not None and (
+                                            previous[0] == artifact_check.size
+                                            and previous[1]
+                                            == artifact_check.sha256):
+                                        check_ok = False
+                                        check_error = (
+                                            "файл рестарта не изменился")
+                                    else:
+                                        check_size = artifact_check.size
+                                        check_sha = artifact_check.sha256
+                                        check_mtime = artifact_check.mtime_ns
+                                else:
+                                    check_ok = False
+                                    check_error = artifact_check.error or (
+                                        "устаревший файл рестарта")
+                            else:
+                                file_check = verify_result_file(
+                                    artifact_path,
+                                    expected_kind=suffix or None,
+                                    not_before_ns=int(not_before_ns),
+                                    max_bytes=(
+                                        config.limits.max_artifact_bytes),
+                                    deadline_s=(
+                                        config.limits.artifact_read_timeout_s),
+                                    clock=config.clock,
+                                    sleep=config.sleep,
+                                    poll_interval_s=(
+                                        config.limits.artifact_poll_interval_s),
+                                )
+                                check_ok = file_check.ok and (
+                                    file_check.verified)
+                                check_size = file_check.size
+                                check_sha = file_check.sha256
+                                check_mtime = file_check.mtime_ns
+                                check_error = file_check.error
+                                if check_ok and previous is not None and (
+                                        previous[0] == check_size
+                                        and previous[1] == check_sha):
+                                    check_ok = False
+                                    check_error = (
+                                        "целевой файл не изменился")
+                            if check_ok:
                                 records.append(ArtifactRecord(
                                     path=artifact_path,
                                     role=role,
-                                    size=check.size,
-                                    sha256=check.sha256,
+                                    size=check_size,
+                                    sha256=check_sha,
                                     fresh=True,
-                                    mtime_ns=check.mtime_ns,
+                                    mtime_ns=check_mtime,
                                 ))
                             else:
                                 extra_warnings.append(
                                     f"артефакт не подтверждён ({role}): "
-                                    f"{check.error or 'устаревший'}")
+                                    f"{check_error or 'устаревший'}")
                         if extra_warnings:
                             result = replace(
                                 result,

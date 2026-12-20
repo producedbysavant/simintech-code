@@ -15,7 +15,22 @@
 """
 
 import importlib
-from typing import Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+
+if TYPE_CHECKING:
+    # Статическим анализаторам нужны явные имена; во время выполнения
+    # импорт остаётся ленивым через __getattr__ и не тянет comtypes/COM.
+    from .core.com_client import COMClient, SessionOwnership
+    from .core.project import Project
+    from .core.page import Page
+    from .core.block import Block
+    from .core.port import Port
+    from .core.wire import Wire
+    from .core.signal import Signal
+    from .core.simulation import Simulation
+    from .core.script_bridge import ScriptBridge, PageRunResult
+    from .core.pack import Pack
+    from .core.topology import read_topology
 
 from .script_probe import (
     OUTCOME_ABORTED,

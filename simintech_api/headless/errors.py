@@ -45,11 +45,14 @@ class CliTimeoutError(CliError, TimeoutError):
 
     def __init__(self, message: str, *, stdout: str = "", stderr: str = "",
                  command: Sequence[str] = (),
-                 outcome: Any = None) -> None:
+                 outcome: Any = None, opid: str = "",
+                 cleanup_status: str = "") -> None:
         self.stdout = stdout
         self.stderr = stderr
         self.command = tuple(command)
         self.outcome = outcome
+        self.opid = opid
+        self.cleanup_status = cleanup_status
         super().__init__(message)
 
 

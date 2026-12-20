@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -105,6 +107,91 @@ def _atomic_write_json(path: str, payload: Mapping[str, Any], *,
         raise
 
 
+@contextlib.contextmanager
+def _journal_process_lock(root: str) -> Iterator[None]:
+    """Межпроцессная блокировка проверки журнала и резервирования opid."""
+    os.makedirs(root, exist_ok=True)
+    lock_path = os.path.join(root, ".journal.lock")
+    handle = open(lock_path, "a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def _write_exclusive_json(
+    path: str, payload: Mapping[str, Any], *, do_fsync: bool = True
+) -> None:
+    """Записать новый JSON один раз, не заменяя существующий файл."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        data = _json_bytes(payload)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            if do_fsync:
+                os.fsync(handle.fileno())
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError as exc:
+            raise JournalError("запись уже создана конкурентно") from exc
+        except OSError:
+            try:
+                exclusive_fd = os.open(
+                    path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError as exc:
+                raise JournalError(
+                    "запись уже создана конкурентно") from exc
+            with os.fdopen(exclusive_fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                if do_fsync:
+                    os.fsync(handle.fileno())
+        if do_fsync:
+            _fsync_directory(directory)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    else:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
 def _read_json(path: str) -> Optional[Dict[str, Any]]:
     try:
         with open(path, encoding="utf-8") as handle:
@@ -167,6 +254,7 @@ class OperationIntent:
     modifying: bool = True
     macro_sha256: str = ""
     macro_bytes: int = 0
+    request_fingerprint: str = ""
     expected_artifacts: Tuple[ArtifactRecord, ...] = ()
     parameters: Mapping[str, str] = field(default_factory=dict)
 
@@ -204,6 +292,7 @@ class OperationIntent:
             "modifying": bool(self.modifying),
             "macro_sha256": self.macro_sha256,
             "macro_bytes": int(self.macro_bytes),
+            "request_fingerprint": self.request_fingerprint,
             "expected_artifacts": [
                 dict(item) for item in _artifact_dicts(
                     self.expected_artifacts)],
@@ -247,6 +336,7 @@ class OperationIntent:
             modifying=bool(data.get("modifying", True)),
             macro_sha256=str(data.get("macro_sha256", "")),
             macro_bytes=int(data.get("macro_bytes", 0) or 0),
+            request_fingerprint=str(data.get("request_fingerprint", "")),
             expected_artifacts=tuple(artifacts),
             parameters=parameters,
         )
@@ -530,34 +620,39 @@ class OperationJournal:
         """Атомарно записать намерение до старта процесса."""
         validate_opid(intent.opid)
         with self._lock:
-            if check_reconciliation and intent.modifying:
-                state = self.reconciliation_state()
-                if state.blocks_new_writes:
-                    first_opid = (
-                        state.blocked_opids[0]
-                        if state.blocked_opids
-                        else state.incomplete_opids[0]
-                        if state.incomplete_opids
-                        else state.unknown_outcomes[0]
-                        if state.unknown_outcomes
-                        else None)
-                    raise ReconciliationRequiredError(
-                        f"новые записи заблокированы до сверки журнала: "
-                        f"{state.reason}",
-                        opid=first_opid,
-                        reason=state.reason,
-                    )
-            intent_path = self.intent_path(intent.opid)
-            if os.path.exists(intent_path):
-                raise JournalError(
-                    f"намерение операции {intent.opid} уже записано")
-            try:
-                _atomic_write_json(
-                    intent_path, intent.to_dict(), do_fsync=self._fsync)
-            except OSError as exc:
-                raise JournalError(
-                    f"намерение не записано: {type(exc).__name__}") from exc
-            return intent_path
+            with _journal_process_lock(self.root):
+                if check_reconciliation and intent.modifying:
+                    state = self.reconciliation_state()
+                    if state.blocks_new_writes:
+                        first_opid = (
+                            state.blocked_opids[0]
+                            if state.blocked_opids
+                            else state.incomplete_opids[0]
+                            if state.incomplete_opids
+                            else state.unknown_outcomes[0]
+                            if state.unknown_outcomes
+                            else None)
+                        raise ReconciliationRequiredError(
+                            f"новые записи заблокированы до сверки журнала: "
+                            f"{state.reason}",
+                            opid=first_opid,
+                            reason=state.reason,
+                        )
+                intent_path = self.intent_path(intent.opid)
+                if os.path.exists(intent_path):
+                    raise JournalError(
+                        f"намерение операции {intent.opid} уже записано")
+                try:
+                    _write_exclusive_json(
+                        intent_path, intent.to_dict(),
+                        do_fsync=self._fsync)
+                except JournalError:
+                    raise
+                except OSError as exc:
+                    raise JournalError(
+                        f"намерение не записано: "
+                        f"{type(exc).__name__}") from exc
+                return intent_path
 
     def begin(self, intent: OperationIntent, *,
               check_reconciliation: bool = True) -> str:
@@ -574,18 +669,20 @@ class OperationJournal:
         """Атомарно записать итог операции."""
         validate_opid(record.opid)
         with self._lock:
-            intent_path = self.intent_path(record.opid)
-            if check_intent and not os.path.exists(intent_path):
-                raise JournalError(
-                    f"итог операции {record.opid} записывается без намерения")
-            result_path = self.result_path(record.opid)
-            try:
-                _atomic_write_json(
-                    result_path, record.to_dict(), do_fsync=self._fsync)
-            except OSError as exc:
-                raise JournalError(
-                    f"итог не записан: {type(exc).__name__}") from exc
-            return result_path
+            with _journal_process_lock(self.root):
+                intent_path = self.intent_path(record.opid)
+                if check_intent and not os.path.exists(intent_path):
+                    raise JournalError(
+                        f"итог операции {record.opid} записывается без "
+                        "намерения")
+                result_path = self.result_path(record.opid)
+                try:
+                    _atomic_write_json(
+                        result_path, record.to_dict(), do_fsync=self._fsync)
+                except OSError as exc:
+                    raise JournalError(
+                        f"итог не записан: {type(exc).__name__}") from exc
+                return result_path
 
     def finish(
         self,
@@ -606,6 +703,26 @@ class OperationJournal:
             return_record = record
         self.write_record(return_record)
         return return_record
+
+    def find_request(
+        self, request_id: str
+    ) -> Optional[Tuple[OperationIntent, Optional[JournalRecord]]]:
+        """Найти прежнюю операцию по обезличенному `request_id`."""
+        wanted = sanitize_request_id(request_id)
+        if not wanted:
+            return None
+        for opid in self.list_opids():
+            intent_path = self.intent_path(opid)
+            if not os.path.exists(intent_path):
+                continue
+            intent = self.load_intent(opid)
+            if intent is None or intent.request_id != wanted:
+                continue
+            record: Optional[JournalRecord] = None
+            if os.path.exists(self.result_path(opid)):
+                record = self.load_record(opid)
+            return intent, record
+        return None
 
     def load_intent(self, opid: str) -> Optional[OperationIntent]:
         path = self.intent_path(opid)

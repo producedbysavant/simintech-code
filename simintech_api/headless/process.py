@@ -374,12 +374,25 @@ class _PopenRawProcess:
         self._proc.kill()
 
     def close(self) -> None:
-        for stream in (self.stdout, self.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:                              # noqa: BLE001
-                    pass
+        self._close(close_streams=True)
+
+    def close_detached(self) -> None:
+        """Закрыть процесс, не блокируясь на буферизованных потоках.
+
+        Используется, когда читатель потока ещё ждёт EOF от потомка,
+        удерживающего канал: `BufferedReader.close()` из управляющего
+        потока ждал бы конца чтения и растягивал бы тайм-аут.
+        """
+        self._close(close_streams=False)
+
+    def _close(self, *, close_streams: bool) -> None:
+        if close_streams:
+            for stream in (self.stdout, self.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:                              # noqa: BLE001
+                        pass
         if self._proc.returncode is None:
             try:
                 self._proc.wait(timeout=0.1)
@@ -764,6 +777,7 @@ class ProcessRunner:
         job: Optional[JobObject] = None
         raw: Optional[RawProcess] = None
         pump: Optional[BoundedStreamPump] = None
+        pump_finished = True
         identity: Optional[ProcessIdentity] = None
         state: Dict[str, bool] = {
             "spawned": False,
@@ -867,6 +881,7 @@ class ProcessRunner:
             cleanup_start = self._clock()
             pump_result = self._finish_pump(
                 pump, raw, request, warnings)
+            pump_finished = bool(pump_result.finished)
             cleanup_s = float(self._clock()) - float(cleanup_start)
             if cleanup_status is CleanupStatus.NOT_STARTED:
                 cleanup_status = CleanupStatus.CONFIRMED
@@ -887,8 +902,10 @@ class ProcessRunner:
                 stderr=decode_output(pump_result.stderr),
                 timed_out=timed_out,
                 cancelled=cancelled,
-                stdout_truncated=pump_result.stdout_truncated,
-                stderr_truncated=pump_result.stderr_truncated,
+                stdout_truncated=(
+                    pump_result.stdout_truncated or not pump_finished),
+                stderr_truncated=(
+                    pump_result.stderr_truncated or not pump_finished),
                 cleanup_status=cleanup_status,
                 cleanup_error=cleanup_error,
                 duration_s=duration_s,
@@ -911,10 +928,18 @@ class ProcessRunner:
             raise
         finally:
             if pump is not None:
-                pump.wait(timeout=0.1)
+                final_pump = pump.wait(timeout=0.1)
+                pump_finished = bool(final_pump.finished)
             if raw is not None:
                 try:
-                    raw.close()
+                    if pump is not None and not pump_finished:
+                        detacher = getattr(raw, "close_detached", None)
+                        if callable(detacher):
+                            detacher()
+                        else:
+                            raw.close()
+                    else:
+                        raw.close()
                 except Exception:                              # noqa: BLE001
                     pass
             if job is not None:
@@ -1257,13 +1282,7 @@ class ProcessRunner:
         request: SpawnRequest,
         warnings: List[str],
     ) -> PumpResult:
-        result = pump.wait(timeout=request.terminate_grace_s)
-        if result.finished:
-            return result
-        try:
-            raw.close()
-        except Exception:                                      # noqa: BLE001
-            pass
+        del raw
         result = pump.wait(timeout=request.terminate_grace_s)
         if not result.finished:
             warnings.append(

@@ -340,13 +340,14 @@ def test_normal_document_still_parses(tmp_path):
 
 
 def _binary_prt() -> bytes:
-    """Минимальный двоичный .prt (zlib-поток с шапкой проекта)."""
+    """Минимальный двоичный .prt (zlib-поток с шапкой и XML проекта)."""
     header = bytearray(135)
     header[0:4] = (135).to_bytes(4, "little")
     header[5] = 0
     header[6:8] = b"\x01\x01"
     header[8] = 1
-    return zlib.compress(bytes(header), 9)
+    return zlib.compress(
+        bytes(header) + b"<Header><project><page/></project></Header>", 9)
 
 
 class FakeBackend:
@@ -745,3 +746,25 @@ def test_export_db_missing_source_is_runtime_error(tmp_path):
             str(tmp_path / "absent.prt"), str(tmp_path / "db.xml"),
             config=_config(tmp_path, factory))
     assert factory.calls == []
+
+
+def test_sdb_namespace_xml_keeps_categories_and_export_validates(tmp_path):
+    namespaced = SDB_XML.replace(
+        "<root>", '<root xmlns="urn:simintech:sdb">')
+    direct = tmp_path / "namespaced.xml"
+    direct.write_text(namespaced, encoding="utf-8")
+    parsed = SignalDatabase.from_xml(direct)
+    assert parsed.is_loaded is True
+    assert [item.name for item in parsed.categories] == ["Управление"]
+    assert len(parsed.categories[0].groups) == 1
+    assert len(parsed.categories[0].groups[0].signals) == 2
+
+    source = _make_project(tmp_path)
+    out = tmp_path / "out" / "signals.xml"
+    factory = FakeFactory(
+        on_spawn=lambda request: _write_macro_results(
+            request, xml_text=namespaced))
+    result = export_db_via_macro(
+        str(source), str(out), config=_config(tmp_path, factory))
+    assert out.is_file()
+    assert "Управление" in Path(result).read_text(encoding="utf-8")

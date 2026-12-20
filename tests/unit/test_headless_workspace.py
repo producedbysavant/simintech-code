@@ -688,3 +688,56 @@ def test_make_writable_skips_symlink_and_hardlink(tmp_path):
             assert not (os.stat(outside).st_mode & stat.S_IWRITE)
     finally:
         os.chmod(outside, 0o644)
+
+
+def test_project_audit_unverifiable_outcomes_fail_closed(tmp_path):
+    project = tmp_path / "model.xprt"
+    external = "C:/Temp/out.txt"
+    project.write_text(
+        f"<Header><project><value>{external}</value></project></Header>",
+        encoding="utf-8")
+    small = workspace_mod.audit_project_outputs_result(
+        str(project), max_bytes=32)
+    assert small.status == workspace_mod.AUDIT_UNVERIFIABLE
+    assert "предел" in small.reason
+    with pytest.raises(workspace_mod.ProjectAuditError):
+        audit_project_outputs(str(project), max_bytes=32)
+
+    malformed = tmp_path / "broken.xprt"
+    malformed.write_text("<Header><project>", encoding="utf-8")
+    broken = workspace_mod.audit_project_outputs_result(str(malformed))
+    assert broken.status == workspace_mod.AUDIT_UNVERIFIABLE
+    with pytest.raises(workspace_mod.ProjectAuditError):
+        audit_project_outputs(str(malformed))
+
+    bomb = tmp_path / "bomb.prt"
+    header = bytearray(135)
+    header[0:4] = (135).to_bytes(4, "little")
+    header[8] = 1
+    bomb.write_bytes(zlib.compress(
+        bytes(header) + b"<Header>" + b"A" * 4096 + b"</Header>", 9))
+    bounded = workspace_mod.audit_project_outputs_result(
+        str(bomb), max_bytes=512)
+    assert bounded.status == workspace_mod.AUDIT_UNVERIFIABLE
+    assert "предел" in bounded.reason
+
+
+def test_publish_directory_rejects_reserved_manifest_name(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / ".publish-manifest.json").write_text(
+        "hello", encoding="utf-8")
+    with pytest.raises(PublicationError, match="зарезервированное"):
+        publish_directory(
+            str(bundle), str(tmp_path / "out" / "artifact"),
+            token="abcdef0123456789")
+    assert not (tmp_path / "out" / "artifact.current.json").exists()
+
+    upper = tmp_path / "bundle-upper"
+    upper.mkdir()
+    (upper / ".PUBLISH-MANIFEST.JSON").write_text(
+        "hello", encoding="utf-8")
+    with pytest.raises(PublicationError, match="зарезервированное"):
+        publish_directory(
+            str(upper), str(tmp_path / "out" / "artifact2"),
+            token="abcdef0123456789")

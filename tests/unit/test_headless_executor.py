@@ -67,8 +67,9 @@ VALID_XPRT = (
 )
 
 
-def _binary_prt(visible=1, payload=b"", *, declared=135,
-                variant=(1, 1)):
+def _binary_prt(visible=1,
+                payload=b"<Header><project><page/></project></Header>",
+                *, declared=135, variant=(1, 1)):
     """Двоичный .prt: zlib-поток с шапкой проекта и признаком окна в байте 8."""
     header = bytearray(declared)
     header[0:4] = declared.to_bytes(4, "little")
@@ -1168,10 +1169,21 @@ def test_run_project_file_with_saved_output_is_verified(tmp_path):
         output_paths=("out.txt",),
         expected_lines=("t=0 y=1", "t=10 y=2"),
         opid="op-run-output"))
-    assert result.effect_status is EffectStatus.VERIFIED
-    assert result.verified is True
-    assert result.artifacts
-    stored = pathlib.Path(result.artifacts[0].path)
+    assert result.effect_status is EffectStatus.UNVERIFIED
+    assert result.verified is False
+    assert "время" in result.error
+
+    result_confirmed = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.txt",),
+        expected_lines=("t=0 y=1", "t=10 y=2"),
+        validator=lambda path: "y=2" in pathlib.Path(path).read_text(
+            encoding="utf-8"),
+        opid="op-run-output-confirmed"))
+    assert result_confirmed.effect_status is EffectStatus.VERIFIED
+    assert result_confirmed.verified is True
+    assert result_confirmed.artifacts
+    stored = pathlib.Path(result_confirmed.artifacts[0].path)
     assert stored.is_file()
     assert "y=2" in stored.read_text(encoding="utf-8")
     assert str(tmp_path / "artifacts") in str(stored)
@@ -1228,6 +1240,23 @@ def test_run_project_validator_and_failed_process(tmp_path):
     assert result.effect_status is EffectStatus.VERIFIED
     assert result.verified is True
     assert seen["path"].endswith("model.prt")
+
+    result_false = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=5,
+        validator=lambda path: False, opid="op-run-validator-false"))
+    assert result_false.effect_status is EffectStatus.UNVERIFIED
+    assert result_false.verified is False
+    assert "валидатор" in result_false.error
+
+    def broken_validator(path):
+        raise RuntimeError("validator failure")
+
+    result_broken = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=5,
+        validator=broken_validator, opid="op-run-validator-broken"))
+    assert result_broken.effect_status is EffectStatus.UNVERIFIED
+    assert result_broken.verified is False
+    assert "валидатор" in result_broken.error
 
     def write_output(request):
         cwd = pathlib.Path(request.cwd)
@@ -1342,13 +1371,15 @@ def test_archive_failure_drops_deleted_workspace_artifacts(tmp_path):
     assert result.effect_status is EffectStatus.VERIFIED
     assert result.cleanup_status is CleanupStatus.CONFIRMED
     txn_root = os.path.normcase(os.path.abspath(str(tmp_path / "txn")))
+    assert os.path.exists(seen["workspace_out"])
+    assert result.artifacts
     for item in result.artifacts:
-        item_abs = os.path.normcase(os.path.abspath(item.path))
-        assert os.path.commonpath([item_abs, txn_root]) != txn_root
         assert os.path.exists(item.path)
-    assert not os.path.exists(seen["workspace_out"])
+        item_abs = os.path.normcase(os.path.abspath(item.path))
+        if os.path.commonpath([item_abs, txn_root]) == txn_root:
+            continue
     assert any("не сохранён" in item for item in result.warnings)
-    assert any("удалённой рабочей копии" in item
+    assert any("сохранена для восстановления" in item
                for item in result.warnings)
 
 
@@ -1540,7 +1571,8 @@ def test_run_project_requires_all_declared_outputs(tmp_path):
     source2 = _make_source(tmp_path / "all")
     result2 = executor2.run(RunProjectRequest(
         source_path=str(source2), end_time=10,
-        output_paths=("a.xprt", "b.xprt"), opid="op-run-all-outputs"))
+        output_paths=("a.xprt", "b.xprt"),
+        validator=lambda path: True, opid="op-run-all-outputs"))
     assert result2.effect_status is EffectStatus.VERIFIED
     assert result2.verified is True
 
@@ -1771,3 +1803,106 @@ def test_new_headless_modules_do_not_import_subprocess_directly():
                     for alias in node.names), name
             elif isinstance(node, ast.ImportFrom):
                 assert (node.module or "") != "subprocess", name
+
+
+def test_publication_rejects_swap_between_verification_and_publish(
+        tmp_path, monkeypatch):
+    from simintech_api.headless import executor as executor_mod
+
+    source = _make_source(tmp_path, "model.xprt", body=VALID_XPRT)
+    target = tmp_path / "out" / "converted.xprt"
+
+    def on_spawn(request):
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        with open(staged_out, "w", encoding="utf-8") as handle:
+            handle.write(VALID_XPRT)
+
+    real_publish = executor_mod.publish_file
+
+    def swapping_publish(source_path, target_path, **kwargs):
+        pathlib.Path(source_path).write_text("broken", encoding="utf-8")
+        return real_publish(source_path, target_path, **kwargs)
+
+    monkeypatch.setattr(executor_mod, "publish_file", swapping_publish)
+    factory = FakeFactory(on_spawn=on_spawn)
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(ConvertProjectRequest(
+        source_path=str(source), target_path=str(target),
+        opid="op-swap-publish", publish=True))
+    assert result.publication_status is PublicationStatus.FAILED
+    assert result.verified is False
+    assert not target.exists()
+
+
+def test_request_id_idempotency_replays_and_rejects_conflict(tmp_path):
+    source = _make_source(tmp_path, "model.xprt", body=VALID_XPRT)
+    target = tmp_path / "out" / "converted.xprt"
+    calls = []
+
+    def on_spawn(request):
+        calls.append(request)
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        with open(staged_out, "w", encoding="utf-8") as handle:
+            handle.write(VALID_XPRT)
+
+    factory = FakeFactory(on_spawn=on_spawn)
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    first = executor.run(ConvertProjectRequest(
+        source_path=str(source), target_path=str(target),
+        request_id="req-idem", opid="op-idem-1", publish=True))
+    assert first.verified is True
+    assert len(calls) == 1
+    second = executor.run(ConvertProjectRequest(
+        source_path=str(source), target_path=str(target),
+        request_id="req-idem", opid="op-idem-2", publish=True))
+    assert len(calls) == 1
+    assert second.opid == "op-idem-1"
+    assert any("повтор request_id" in item for item in second.warnings)
+    with pytest.raises(CliValidationError, match="request_id"):
+        executor.run(ConvertProjectRequest(
+            source_path=str(source),
+            target_path=str(tmp_path / "out" / "other.xprt"),
+            request_id="req-idem", opid="op-idem-3", publish=True))
+    assert len(calls) == 1
+
+
+def test_audit_unverifiable_project_refuses_before_spawn(tmp_path):
+    source = tmp_path / "src" / "broken.xprt"
+    source.parent.mkdir(parents=True)
+    source.write_text("<Header><project>", encoding="utf-8")
+    target = tmp_path / "out" / "converted.xprt"
+    factory = FakeFactory()
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(ConvertProjectRequest(
+        source_path=str(source), target_path=str(target),
+        opid="op-audit-broken", publish=True))
+    assert factory.calls == []
+    assert result.process_status is ProcessStatus.NOT_STARTED
+    assert result.verified is False
+    assert "проверить не удалось" in result.error
+
+
+def test_run_project_json_early_stop_not_verified(tmp_path):
+    source = _make_source(tmp_path, "model.xprt", body=VALID_XPRT)
+
+    def early_stop(request):
+        cwd = pathlib.Path(request.cwd)
+        (cwd / "out.json").write_text(
+            json.dumps({"t": 0, "error": "stopped"}), encoding="utf-8")
+
+    factory = FakeFactory(on_spawn=early_stop)
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.json",), opid="op-run-json-early"))
+    assert result.verified is False
+    assert result.effect_status is EffectStatus.UNVERIFIED
+
+    result_false = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.json",),
+        validator=lambda path: False, opid="op-run-json-false"))
+    assert result_false.verified is False
+    assert "валидатор" in result_false.error

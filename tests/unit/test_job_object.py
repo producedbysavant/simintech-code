@@ -88,6 +88,8 @@ class _FakeKernel32:
         self.open_ok = True
         self.terminate_ok = True
         self.wait_result = 0
+        self.active_processes = 0
+        self.query_ok = True
         self.alive = True
         self.created_seconds = 1700000000.0
         self.executable = "C:\\SimInTech64\\bin\\mmain.exe"
@@ -140,6 +142,15 @@ class _FakeKernel32:
     def WaitForSingleObject(self, handle, timeout_ms):
         self.calls.append(("WaitForSingleObject", handle, timeout_ms))
         return self.wait_result
+
+    def QueryInformationJobObject(self, job, info_class, ptr, size, ret):
+        del size, ret
+        self.calls.append(("QueryInformationJobObject", job, info_class))
+        if not self.query_ok:
+            return 0
+        info = getattr(ptr, "_obj", ptr)
+        info.ActiveProcesses = int(self.active_processes)
+        return 1
 
     def GetExitCodeProcess(self, handle, ptr):
         del handle
@@ -250,10 +261,15 @@ def test_assign_terminate_and_wait_job(monkeypatch):
     assert job_object.terminate_job(0) == (False, 0)
 
     fake.wait_result = 0
+    fake.active_processes = 0
     assert job_object.wait_for_job_empty(777, 1.5) is True
-    assert ("WaitForSingleObject", 777, 1500) in fake.calls
-    fake.wait_result = 0x102
+    assert ("QueryInformationJobObject", 777, 1) in fake.calls
+    fake.active_processes = 1
     assert job_object.wait_for_job_empty(777, 0.0) is False
+    fake.active_processes = 0
+    fake.query_ok = False
+    assert job_object.wait_for_job_empty(777, 0.0) is False
+    fake.query_ok = True
     assert job_object.wait_for_job_empty(0, 1.0) is False
 
 
