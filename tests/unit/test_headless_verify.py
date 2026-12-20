@@ -4,6 +4,7 @@ import builtins
 import hashlib
 import json
 import os
+import random
 import sys
 import zlib
 
@@ -52,14 +53,14 @@ def _stale(path):
     return path.stat().st_mtime_ns + 1_000_000_000
 
 
-def _binary_prt(visible=1, payload=b""):
-    declared = 139
+def _binary_prt(visible=1, payload=b"", *, declared=135,
+                variant=(1, 1)):
     header = bytearray(declared)
     header[0:4] = declared.to_bytes(4, "little")
     header[4] = 0
     header[5] = 0
-    header[6] = 1
-    header[7] = 1
+    header[6] = variant[0]
+    header[7] = variant[1]
     header[8] = visible
     return zlib.compress(bytes(header) + payload, 9)
 
@@ -303,25 +304,35 @@ def test_verify_result_xprt_valid_and_corrupted(tmp_path):
 
 def test_verify_result_prt_binary_contract(tmp_path):
     good = tmp_path / "good.prt"
-    good.write_bytes(_binary_prt(1, b"project payload"))
+    good.write_bytes(_binary_prt(1, b"project payload", declared=135))
     result = verify_result_file(
         str(good), expected_kind="prt", not_before_ns=_fresh(good))
     assert result.ok is True
     assert result.verified is True
     assert result.kind == "prt"
     assert result.details["visible_flag"] == 1
-    assert result.details["declared_header"] == 139
+    assert result.details["declared_header"] == 135
+    assert result.details["inflated_total"] >= 135
+
+    for index, variant in enumerate(((1, 1), (1, 0), (0, 0))):
+        path = tmp_path / f"variant-{index}.prt"
+        path.write_bytes(_binary_prt(
+            0 if index == 2 else 1, b"payload" * 4,
+            declared=135, variant=variant))
+        result = verify_result_file(str(path))
+        assert result.ok is True, (variant, result.error)
+        assert result.verified is True, (variant, result.error)
+        assert result.details["declared_header"] == 135
 
     hidden = tmp_path / "hidden.prt"
-    hidden.write_bytes(_binary_prt(0))
+    hidden.write_bytes(_binary_prt(0, b"\x00" * 135, declared=135))
     result = verify_result_file(str(hidden))
     assert result.ok is True
     assert result.verified is True
     assert result.details["visible_flag"] == 0
 
     minimal = tmp_path / "minimal.prt"
-    minimal.write_bytes(zlib.compress(
-        b"\x87\x00\x00\x00\x00\x00\x01\x01\x00" + b"\x00" * 8))
+    minimal.write_bytes(_binary_prt(1, b"", declared=135))
     result = verify_result_file(str(minimal))
     assert result.ok is True
     assert result.verified is True
@@ -332,6 +343,7 @@ def test_verify_result_prt_binary_contract(tmp_path):
     assert result.ok is True
     assert result.verified is True
     assert result.details["inflated_head"] <= 4096
+    assert result.details["inflated_total"] >= 4 * 1024 * 1024
 
     garbage = tmp_path / "garbage.prt"
     garbage.write_bytes(zlib.compress(b"arbitrary bytes, not a project"))
@@ -362,15 +374,45 @@ def test_verify_result_prt_binary_contract(tmp_path):
     assert result.ok is True
     assert result.verified is False
 
-    bad_version = tmp_path / "badver.prt"
-    header = bytearray(_binary_prt(1))
-    raw = zlib.decompress(header)
-    raw = bytearray(raw)
-    raw[6] = 0
-    bad_version.write_bytes(zlib.compress(bytes(raw)))
-    result = verify_result_file(str(bad_version))
+    bad_declared = tmp_path / "baddecl.prt"
+    header = bytearray(_binary_prt(1, b"x" * 100))
+    raw = bytearray(zlib.decompress(header))
+    raw[0:4] = (0).to_bytes(4, "little")
+    bad_declared.write_bytes(zlib.compress(bytes(raw)))
+    result = verify_result_file(str(bad_declared))
     assert result.ok is True
     assert result.verified is False
+
+    crafted = tmp_path / "crafted.prt"
+    crafted_header = bytes([139, 0, 0, 0, 0, 0, 1, 1, 1])
+    crafted.write_bytes(zlib.compress(crafted_header))
+    result = verify_result_file(str(crafted))
+    assert result.ok is True
+    assert result.verified is False
+    assert result.error
+
+    crafted_min = tmp_path / "crafted-min.prt"
+    crafted_min.write_bytes(zlib.compress(bytes([9, 0, 0, 0, 0, 0, 0, 0, 1])))
+    result = verify_result_file(str(crafted_min))
+    assert result.ok is True
+    assert result.verified is False
+
+    crafted_trailing = tmp_path / "crafted-trailing.prt"
+    crafted_trailing.write_bytes(
+        _binary_prt(1, b"payload", declared=135) + b"trailing")
+    result = verify_result_file(str(crafted_trailing))
+    assert result.ok is False
+    assert result.verified is False
+    assert "лишн" in result.error
+
+    big_payload = random.Random(1234).randbytes(1_400_000)
+    large = _binary_prt(1, big_payload, declared=135)
+    truncated = tmp_path / "large-truncated.prt"
+    truncated.write_bytes(large[:len(large) // 2])
+    result = verify_result_file(str(truncated))
+    assert not result.ok
+    assert result.verified is False
+    assert "оборв" in result.error
 
     bad_header = tmp_path / "bad.prt"
     bad_header.write_bytes(b"plain text, not zlib")
@@ -378,9 +420,9 @@ def test_verify_result_prt_binary_contract(tmp_path):
     assert not result.ok
     assert result.verified is False
 
-    truncated = tmp_path / "trunc.prt"
-    truncated.write_bytes(zlib.compress(b"A" * 100)[:8])
-    result = verify_result_file(str(truncated))
+    truncated_small = tmp_path / "trunc.prt"
+    truncated_small.write_bytes(zlib.compress(b"A" * 100)[:8])
+    result = verify_result_file(str(truncated_small))
     assert not result.ok
 
 
@@ -509,6 +551,35 @@ def test_verify_xprt_limits_depth_and_size(tmp_path, monkeypatch):
     assert result.ok is False
     assert result.verified is False
     assert "предел" in result.error
+
+
+def test_verify_large_xprt_over_16mib_passes(tmp_path):
+    from simintech_api.headless import verify as verify_mod
+
+    assert verify_mod.MAX_XPRT_VERIFY_BYTES >= 64 * 1024 * 1024
+    assert verify_mod.MAX_XML_VERIFY_BYTES >= 64 * 1024 * 1024
+    big_text = "x" * (17 * 1024 * 1024)
+    xprt = tmp_path / "large.xprt"
+    xprt.write_text(
+        "<Header><project><page><object><name>`B`</name>"
+        f"<value>`{big_text}`</value></object></page></project></Header>",
+        encoding="utf-8")
+    assert xprt.stat().st_size > 16 * 1024 * 1024
+    result = verify_result_file(str(xprt))
+    assert result.ok is True
+    assert result.verified is True
+    assert result.kind == "xprt"
+    assert result.details["pages"] == 1
+
+    xml = tmp_path / "large.xml"
+    xml.write_text(
+        f"<database><category><name>{big_text}</name></category></database>",
+        encoding="utf-8")
+    assert xml.stat().st_size > 16 * 1024 * 1024
+    result_xml = verify_result_file(str(xml))
+    assert result_xml.ok is True
+    assert result_xml.verified is True
+    assert result_xml.kind == "xml"
 
 
 def test_verify_result_extension_mismatch(tmp_path):

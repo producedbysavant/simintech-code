@@ -66,15 +66,15 @@ VALID_XPRT = (
 )
 
 
-def _binary_prt(visible=1, payload=b""):
+def _binary_prt(visible=1, payload=b"", *, declared=135,
+                variant=(1, 1)):
     """Двоичный .prt: zlib-поток с шапкой проекта и признаком окна в байте 8."""
-    declared = 139
     header = bytearray(declared)
     header[0:4] = declared.to_bytes(4, "little")
     header[4] = 0
     header[5] = 0
-    header[6] = 1
-    header[7] = 1
+    header[6] = variant[0]
+    header[7] = variant[1]
     header[8] = visible
     return zlib.compress(bytes(header) + payload, 9)
 
@@ -1373,7 +1373,15 @@ def test_save_as_and_convert_prt_binary_publication(tmp_path):
     assert target.read_bytes() == VALID_PRT
 
     convert_target = tmp_path / "out2" / "converted.prt"
-    factory2 = FakeFactory(on_spawn=on_spawn)
+    variant_output = _binary_prt(1, b"payload", declared=135, variant=(1, 0))
+
+    def on_spawn_variant(request):
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        with open(staged_out, "wb") as handle:
+            handle.write(variant_output)
+
+    factory2 = FakeFactory(on_spawn=on_spawn_variant)
     executor2 = HeadlessExecutor(_config(
         tmp_path / "conv", factory=factory2))
     source2 = _make_source(tmp_path / "conv", "model.prt", body=VALID_PRT)
@@ -1383,7 +1391,7 @@ def test_save_as_and_convert_prt_binary_publication(tmp_path):
     assert result2.effect_status is EffectStatus.VERIFIED
     assert result2.publication_status is PublicationStatus.PUBLISHED
     assert result2.verified is True
-    assert convert_target.read_bytes() == VALID_PRT
+    assert convert_target.read_bytes() == variant_output
 
 
 def test_prt_garbage_zlib_not_verified_or_published(tmp_path):

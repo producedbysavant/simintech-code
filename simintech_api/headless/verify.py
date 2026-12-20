@@ -31,12 +31,14 @@ MAX_MARKER_BYTES = 64 * 1024
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 #: Малый предел ранней распаковки двоичного `.prt` (заголовок формата).
 PRT_HEADER_CAP = 4096
-#: Сколько сжатых байт начала файла читать для проверки заголовка `.prt`.
+#: Размер порции входного/выходного потока при проверке `.prt`.
 PRT_HEADER_INPUT_BYTES = 64 * 1024
+#: Предел распакованного `.prt` в байтах (не больше предела артефакта).
+MAX_PRT_INFLATED_BYTES = MAX_ARTIFACT_BYTES
 #: Предел размера XML для независимой структурной проверки.
-MAX_XML_VERIFY_BYTES = 16 * 1024 * 1024
+MAX_XML_VERIFY_BYTES = MAX_ARTIFACT_BYTES
 #: Пределы потокового разбора `.xprt`: размер, элементы и вложенность.
-MAX_XPRT_VERIFY_BYTES = MAX_XML_VERIFY_BYTES
+MAX_XPRT_VERIFY_BYTES = MAX_ARTIFACT_BYTES
 MAX_XPRT_ELEMENTS = 1_000_000
 MAX_XPRT_DEPTH = 4096
 #: Текстовые форматы, для которых применимы ожидания текста/строк.
@@ -367,45 +369,25 @@ def _local_tag(tag: Any) -> str:
     return text
 
 
-def _parse_xml_text(raw: bytes) -> Tuple[Optional[ET.Element], str]:
-    if len(raw) > MAX_XML_VERIFY_BYTES:
+class _XmlLimitError(Exception):
+    """Потоковый разбор XML превысил защитный предел."""
+
+
+def _stream_xml_stats(
+    raw: bytes, *, limit: int, label: str
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Потоково разобрать XML: корень, страницы, объекты, элементы."""
+    if len(raw) > limit:
         return None, (
-            f"XML больше предела независимой проверки "
-            f"{MAX_XML_VERIFY_BYTES} байт")
+            f"XML ({label}) больше предела независимой проверки "
+            f"{limit} байт")
     try:
         text = decode_text_bytes(raw)
     except UnicodeDecodeError as exc:
-        return None, f"текст XML не декодирован: {type(exc).__name__}"
+        return None, (
+            f"текст XML не декодирован: {type(exc).__name__}")
     if "\x00" in text:
         return None, "XML содержит NUL"
-    stripped = _XML_DECL_RE.sub("", text, count=1)
-    try:
-        root = ET.fromstring(stripped)
-    except Exception as exc:                                   # noqa: BLE001
-        return None, f"XML не разобран: {type(exc).__name__}: {exc}"
-    if root is None:
-        return None, "XML не имеет корня"
-    return root, ""
-
-
-class _XprtLimitError(Exception):
-    """Потоковый разбор `.xprt` превысил защитный предел."""
-
-
-def _verify_xprt(raw: bytes) -> FileVerification:
-    if len(raw) > MAX_XPRT_VERIFY_BYTES:
-        return FileVerification(
-            ok=False,
-            error=f".xprt больше предела независимой проверки "
-                  f"{MAX_XPRT_VERIFY_BYTES} байт")
-    try:
-        text = decode_text_bytes(raw)
-    except UnicodeDecodeError as exc:
-        return FileVerification(
-            ok=False, error=f"текст .xprt не декодирован: "
-                            f"{type(exc).__name__}")
-    if "\x00" in text:
-        return FileVerification(ok=False, error="XML содержит NUL")
     stripped = _XML_DECL_RE.sub("", text, count=1)
     root_tag = ""
     pages = 0
@@ -419,10 +401,10 @@ def _verify_xprt(raw: bytes) -> FileVerification:
                 depth += 1
                 elements += 1
                 if depth > MAX_XPRT_DEPTH:
-                    raise _XprtLimitError(
+                    raise _XmlLimitError(
                         f"вложенность XML больше предела {MAX_XPRT_DEPTH}")
                 if elements > MAX_XPRT_ELEMENTS:
-                    raise _XprtLimitError(
+                    raise _XmlLimitError(
                         f"число элементов XML больше предела "
                         f"{MAX_XPRT_ELEMENTS}")
                 if not root_tag:
@@ -436,75 +418,144 @@ def _verify_xprt(raw: bytes) -> FileVerification:
                     objects += 1
                 depth = max(0, depth - 1)
                 element.clear()
-    except _XprtLimitError as exc:
-        return FileVerification(ok=False, error=str(exc))
+    except _XmlLimitError as exc:
+        return None, str(exc)
     except Exception as exc:                                   # noqa: BLE001
-        return FileVerification(
-            ok=False,
-            error=f"повреждённый .xprt (XML): {type(exc).__name__}: {exc}")
+        return None, (
+            f"повреждённый XML: {type(exc).__name__}: {exc}")
     if not root_tag:
-        return FileVerification(ok=False, error="XML не имеет корня")
+        return None, "XML не имеет корня"
+    return {
+        "root": root_tag,
+        "pages": pages,
+        "objects": objects,
+        "elements": elements,
+    }, ""
+
+
+def _verify_xprt(raw: bytes) -> FileVerification:
+    stats, error = _stream_xml_stats(
+        raw, limit=MAX_XPRT_VERIFY_BYTES, label=".xprt")
+    if stats is None:
+        return FileVerification(ok=False, error=error)
+    root_tag = str(stats["root"])
     if root_tag not in ("header", "project"):
         return FileVerification(
             ok=False,
             error=f"корень .xprt не Header/project: {root_tag!r}")
-    if pages < 1:
+    if int(stats["pages"]) < 1:
         return FileVerification(
             ok=False, error="в .xprt нет главной страницы <page>")
     return FileVerification(
-        ok=True, verified=True, kind="xprt",
-        details={"pages": pages, "objects": objects, "root": root_tag,
-                 "elements": elements})
+        ok=True, verified=True, kind="xprt", details=stats)
+
+
+def _verify_xml(raw: bytes) -> FileVerification:
+    stats, error = _stream_xml_stats(
+        raw, limit=MAX_XML_VERIFY_BYTES, label=".xml")
+    if stats is None:
+        return FileVerification(ok=False, error=error)
+    return FileVerification(
+        ok=True, verified=True, kind="xml", details=stats)
 
 
 def _verify_prt(raw: bytes) -> FileVerification:
-    """Проверить двоичный `.prt`: zlib-поток и шапка проекта.
+    """Проверить двоичный `.prt`: целый zlib-поток и шапка проекта.
 
     Настоящий `.prt` - zlib-поток с двоичной шапкой: первые четыре байта
-    задают длину шапки, байты 6 и 7 имеют признаки версии (1, 1), байт 8 -
-    признак видимости окна (`PRT_VISIBLE_OFFSET`). Распаковывается только
-    небольшое начало потока: проверка формата не должна разворачивать
-    гигабайты и не считает XML с NUL-свободным текстом признаком `.prt`.
+    задают длину шапки (наблюдаемые варианты включают байты 6/7 `(1,1)`,
+    `(1,0)` и `(0,0)`), байт 8 (`PRT_VISIBLE_OFFSET`) - признак видимости
+    окна 0/1. Поток распаковывается порциями до конца с ограниченной памятью:
+    захватывается только начало шапки, остальное отбрасывается, общий объём
+    распаковки ограничен пределом артефакта. Оборванный поток, лишние байты
+    после него и неправдоподобная шапка не дают `verified`.
     """
     if len(raw) < 2 or raw[0] != 0x78 or raw[1] not in (
             0x01, 0x5E, 0x9C, 0xDA):
         return FileVerification(
             ok=False, error="файл .prt не имеет признака zlib-формата")
-    chunk = raw[:PRT_HEADER_INPUT_BYTES]
+    decompressor = zlib.decompressobj()
+    captured = bytearray()
+    total = 0
+    pos = 0
+    pending = b""
+    stream_error = ""
+    while True:
+        if pending:
+            chunk = pending
+            pending = b""
+        elif pos < len(raw):
+            chunk = raw[pos:pos + PRT_HEADER_INPUT_BYTES]
+            pos += len(chunk)
+        else:
+            break
+        try:
+            out = decompressor.decompress(chunk, PRT_HEADER_INPUT_BYTES)
+        except zlib.error as exc:
+            return FileVerification(
+                ok=False,
+                error=f"повреждённый .prt: {type(exc).__name__}")
+        total += len(out)
+        if total > MAX_PRT_INFLATED_BYTES:
+            return FileVerification(
+                ok=False,
+                error="распакованный .prt больше предела "
+                      f"{MAX_PRT_INFLATED_BYTES} байт")
+        if len(captured) < PRT_HEADER_CAP:
+            need = PRT_HEADER_CAP - len(captured)
+            captured.extend(out[:need])
+        pending = decompressor.unconsumed_tail
+        if decompressor.eof:
+            break
     try:
-        decompressor = zlib.decompressobj()
-        head = decompressor.decompress(chunk, PRT_HEADER_CAP)
+        tail = decompressor.flush()
     except zlib.error as exc:
-        return FileVerification(
-            ok=False, error=f"повреждённый .prt: {type(exc).__name__}")
-    if (not decompressor.eof and len(raw) <= PRT_HEADER_INPUT_BYTES
-            and len(head) < PRT_HEADER_CAP):
+        stream_error = f"повреждённый .prt: {type(exc).__name__}"
+    if not stream_error and tail:
+        total += len(tail)
+        if total > MAX_PRT_INFLATED_BYTES:
+            return FileVerification(
+                ok=False,
+                error="распакованный .prt больше предела "
+                      f"{MAX_PRT_INFLATED_BYTES} байт")
+        if len(captured) < PRT_HEADER_CAP:
+            need = PRT_HEADER_CAP - len(captured)
+            captured.extend(tail[:need])
+    if stream_error:
+        return FileVerification(ok=False, error=stream_error)
+    if not decompressor.eof:
         return FileVerification(
             ok=False, error="поток .prt оборван или не завершён")
+    trailing = len(decompressor.unused_data) + len(pending) + (
+        len(raw) - pos)
+    if trailing:
+        return FileVerification(
+            ok=False, error="после zlib-потока .prt есть лишние данные")
     details: Dict[str, Any] = {
-        "inflated_head": len(head),
+        "inflated_head": len(captured),
+        "inflated_total": total,
         "mode": "binary",
     }
-    if len(head) < 9:
+    if len(captured) < 9:
         return FileVerification(
             ok=True, verified=False, kind="prt",
             error="шапка .prt короче 9 байт: формат не подтверждён",
             details=details)
-    declared = int.from_bytes(head[:4], "little")
-    visible = head[8]
+    declared = int.from_bytes(captured[:4], "little")
+    visible = captured[8]
     details.update({
         "declared_header": declared,
         "visible_flag": visible,
     })
-    if not (9 <= declared <= 0xFFFF):
+    if not (16 <= declared <= 0xFFFF):
         return FileVerification(
             ok=True, verified=False, kind="prt",
-            error="шапка .prt не похожа на двоичный заголовок проекта",
+            error="длина шапки .prt вне разумного диапазона",
             details=details)
-    if head[6] != 1 or head[7] != 1:
+    if total < declared:
         return FileVerification(
             ok=True, verified=False, kind="prt",
-            error="шапка .prt не имеет признаков формата проекта",
+            error="распакованный .prt короче объявленной шапки",
             details=details)
     if visible not in (0, 1):
         return FileVerification(
@@ -553,7 +604,9 @@ def verify_result_file(
     suffix = os.path.splitext(path)[1].lower().lstrip(".")
     pre_kind = (expected_kind or suffix).lower().lstrip(".")
     read_limit = max_bytes
-    if pre_kind in ("xprt", "xml"):
+    if pre_kind == "xprt":
+        read_limit = min(max_bytes, MAX_XPRT_VERIFY_BYTES)
+    elif pre_kind == "xml":
         read_limit = min(max_bytes, MAX_XML_VERIFY_BYTES)
     data, info, error = _read_file_with_deadline(
         path, deadline_s=deadline_s, clock=clock, sleep=sleep,
@@ -603,14 +656,13 @@ def verify_result_file(
             error=result.error,
             details={**base_details, **result.details})
     if kind == "xml":
-        root, trim_error = _parse_xml_text(data)
-        if root is None:
-            return fail(f"повреждённый XML: {trim_error}", kind)
-        root_tag = _local_tag(root.tag)
+        result = _verify_xml(data)
+        if not result.ok:
+            return fail(result.error, kind)
         return FileVerification(
             ok=True, verified=True, kind="xml", path=path,
             size=size, sha256=digest, mtime_ns=mtime_ns,
-            details={**base_details, "root": root_tag})
+            details={**base_details, **result.details})
     if kind == "pak":
         result = _verify_pak(data, path)
         if result.ok:
@@ -664,6 +716,7 @@ __all__ = [
     "FileVerification",
     "MAX_ARTIFACT_BYTES",
     "MAX_MARKER_BYTES",
+    "MAX_PRT_INFLATED_BYTES",
     "MAX_XML_VERIFY_BYTES",
     "MAX_XPRT_VERIFY_BYTES",
     "PRT_HEADER_CAP",
