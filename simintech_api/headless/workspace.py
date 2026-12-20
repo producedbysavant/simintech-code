@@ -65,6 +65,8 @@ DEPENDENCY_SUFFIXES: Tuple[str, ...] = (
 
 #: Предел размера сканируемого текста проекта.
 _MAX_SCAN_BYTES = 16 * 1024 * 1024
+#: Предел глубины обхода дерева задания и каталога публикации.
+MAX_TREE_DEPTH = 256
 _CHUNK = 1024 * 1024
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -1351,19 +1353,36 @@ class OperationWorkspace:
             except OSError as exc:
                 errors.append(f"{name}: {type(exc).__name__}")
 
-        def remove_tree(path: str) -> None:
+        stack: List[Tuple[str, int, bool]] = [(root_abs, 0, False)]
+        while stack:
+            path, depth, postorder = stack.pop()
             if not _lexically_within(path, root_abs):
                 errors.append("путь вне каталога задания: удаление отменено")
-                return
+                continue
+            if postorder:
+                if _is_reparse_or_link(path):
+                    remove_reparse(path)
+                else:
+                    try:
+                        os.rmdir(path)
+                    except OSError as exc:
+                        errors.append(
+                            f"{os.path.basename(path)}: "
+                            f"{type(exc).__name__}")
+                continue
+            if depth > MAX_TREE_DEPTH:
+                errors.append(
+                    f"глубина дерева больше предела {MAX_TREE_DEPTH}")
+                continue
             if _is_reparse_or_link(path):
                 remove_reparse(path)
-                return
+                continue
             try:
                 path_stat = os.lstat(path)
             except OSError as exc:
                 errors.append(
                     f"{os.path.basename(path)}: {type(exc).__name__}")
-                return
+                continue
             if stat.S_ISDIR(path_stat.st_mode):
                 try:
                     with os.scandir(path) as entries:
@@ -1372,22 +1391,16 @@ class OperationWorkspace:
                 except OSError as exc:
                     errors.append(
                         f"{os.path.basename(path)}: {type(exc).__name__}")
-                    return
-                for child in children:
-                    remove_tree(child)
-                try:
-                    os.rmdir(path)
-                except OSError as exc:
-                    errors.append(
-                        f"{os.path.basename(path)}: {type(exc).__name__}")
+                    continue
+                stack.append((path, depth, True))
+                for child in reversed(children):
+                    stack.append((child, depth + 1, False))
             else:
                 try:
                     os.remove(path)
                 except OSError as exc:
                     errors.append(
                         f"{os.path.basename(path)}: {type(exc).__name__}")
-
-        remove_tree(root_abs)
         if errors:
             raise CleanupError(
                 "очистка задания не завершена: " + "; ".join(errors[:5]))
@@ -1523,7 +1536,13 @@ def _directory_manifest(root: str) -> Tuple[bytes, Tuple[str, ...]]:
         raise PublicationError(
             "каталог для публикации является ссылкой или junction")
 
-    def walk(current: str) -> None:
+    stack: List[Tuple[str, int]] = [(root_abs, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > MAX_TREE_DEPTH:
+            raise PublicationError(
+                f"глубина каталога публикации больше предела "
+                f"{MAX_TREE_DEPTH}")
         if not _lexically_within(current, root_abs):
             raise PublicationError(
                 "элемент каталога публикации вне его корня")
@@ -1553,7 +1572,7 @@ def _directory_manifest(root: str) -> Tuple[bytes, Tuple[str, ...]]:
                     f"элемент каталога не проверен: "
                     f"{type(exc).__name__}") from exc
             if is_dir:
-                walk(path)
+                stack.append((path, depth + 1))
             elif is_file:
                 rel = os.path.relpath(path, root_abs).replace("\\", "/")
                 fp = compute_fingerprint(path, relative_path=rel)
@@ -1565,8 +1584,6 @@ def _directory_manifest(root: str) -> Tuple[bytes, Tuple[str, ...]]:
             else:
                 raise PublicationError(
                     "каталог для публикации содержит необычный элемент")
-
-    walk(root_abs)
     entries.sort(key=lambda item: str(item["relative_path"]))
     payload = json.dumps(
         {"format": "simintech-headless-publish-dir/1", "files": entries},
@@ -1748,6 +1765,7 @@ def normalize_macro_path(path: str) -> str:
 
 __all__ = [
     "CONFIG_SUFFIXES",
+    "MAX_TREE_DEPTH",
     "DEPENDENCY_SUFFIXES",
     "Fingerprint",
     "OperationWorkspace",

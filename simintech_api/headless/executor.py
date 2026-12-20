@@ -77,6 +77,7 @@ from .protocol import (
     PublicationStatus,
 )
 from .verify import (
+    TEXT_RESULT_KINDS,
     FileVerification,
     verify_artifact,
     verify_macro_marker,
@@ -648,9 +649,32 @@ class HeadlessExecutor:
         finally:
             if result is not None and not isinstance(
                     pending, ReconciliationRequiredError):
-                result = self._apply_final_cleanup(state, result)
+                try:
+                    result = self._apply_final_cleanup(state, result)
+                except Exception as exc:                       # noqa: BLE001
+                    result = replace(
+                        result,
+                        cleanup_status=CleanupStatus.INCOMPLETE,
+                        warnings=tuple(result.warnings) + (
+                            "сбой финализации очистки: "
+                            f"{type(exc).__name__}: {exc}",),
+                    )
                 if lease_acquired:
-                    result = self._release_lease(lease, result)
+                    try:
+                        result = self._release_lease(lease, result)
+                    except Exception as exc:                   # noqa: BLE001
+                        publication = result.publication_status
+                        if publication is PublicationStatus.PUBLISHED:
+                            publication = (
+                                PublicationStatus.PUBLISHED_CLEANUP_FAILED)
+                        result = replace(
+                            result,
+                            cleanup_status=CleanupStatus.UNKNOWN,
+                            publication_status=publication,
+                            warnings=tuple(result.warnings) + (
+                                "сбой освобождения аренды профиля: "
+                                f"{type(exc).__name__}: {exc}",),
+                        )
                 try:
                     self.journal.finish(result, intent=intent)
                 except JournalError:
@@ -1276,10 +1300,10 @@ class HeadlessExecutor:
         except CleanupError as exc:
             state.workspace_cleanup_status = CleanupStatus.INCOMPLETE
             state.workspace_cleanup_error = str(exc)
-        except OSError as exc:
+        except Exception as exc:                               # noqa: BLE001
             state.workspace_cleanup_status = CleanupStatus.INCOMPLETE
             state.workspace_cleanup_error = (
-                f"очистка копии: {type(exc).__name__}")
+                f"очистка копии: {type(exc).__name__}: {exc}")
         state.workspace_cleanup_done = True
         state.workspace_cleanup_seconds = max(
             0.0, float(self.config.clock()) - started)
@@ -2250,12 +2274,18 @@ class HeadlessExecutor:
                 raise PathPolicyError(
                     "output_paths: путь выходит за рабочую копию")
             resolved_outputs.append((safe, target))
-        if (request.expected_text is not None
-                or request.expected_lines is not None) and (
-                len(resolved_outputs) != 1):
-            raise CliValidationError(
-                "expected_text/expected_lines требуют ровно одного "
-                "output_paths")
+        if request.expected_text is not None or (
+                request.expected_lines is not None):
+            if len(resolved_outputs) != 1:
+                raise CliValidationError(
+                    "expected_text/expected_lines требуют ровно одного "
+                    "output_paths")
+            output_kind = os.path.splitext(
+                resolved_outputs[0][0])[1].lower().lstrip(".")
+            if output_kind not in TEXT_RESULT_KINDS:
+                raise CliValidationError(
+                    "expected_text/expected_lines допустимы только для "
+                    f"текстового выхода, получено .{output_kind or 'unknown'}")
         command = build_run_project_command(
             mmain, staged.project_path, request.end_time)
         env_map = self._build_env(state, request.env)

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import sys
 import threading
 import time
@@ -55,6 +56,7 @@ from simintech_api.headless.workspace import (  # noqa: E402
     OperationWorkspace,
     WorkspacePolicy,
 )
+from simintech_api.headless import workspace as workspace_mod  # noqa: E402
 
 MMAIN = "mmain.exe"
 VALID_XPRT = (
@@ -62,7 +64,22 @@ VALID_XPRT = (
     "<class_name>`Усилитель`</class_name>"
     "</object></page></project></Header>"
 )
-VALID_PRT = zlib.compress(b"<Header><project><page/></project></Header>")
+
+
+def _binary_prt(visible=1, payload=b""):
+    """Двоичный .prt: zlib-поток с шапкой проекта и признаком окна в байте 8."""
+    declared = 139
+    header = bytearray(declared)
+    header[0:4] = declared.to_bytes(4, "little")
+    header[4] = 0
+    header[5] = 0
+    header[6] = 1
+    header[7] = 1
+    header[8] = visible
+    return zlib.compress(bytes(header) + payload, 9)
+
+
+VALID_PRT = _binary_prt()
 
 
 class FakeBackend:
@@ -1332,6 +1349,152 @@ def test_archive_failure_drops_deleted_workspace_artifacts(tmp_path):
     assert any("не сохранён" in item for item in result.warnings)
     assert any("удалённой рабочей копии" in item
                for item in result.warnings)
+
+
+def test_save_as_and_convert_prt_binary_publication(tmp_path):
+    source = _make_source(tmp_path, "model.xprt", body=VALID_XPRT)
+    target = tmp_path / "out" / "saved.prt"
+
+    def on_spawn(request):
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        assert staged_out.endswith(".prt")
+        with open(staged_out, "wb") as handle:
+            handle.write(VALID_PRT)
+
+    factory = FakeFactory(on_spawn=on_spawn)
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(SaveAsRequest(
+        source_path=str(source), output_path=str(target),
+        opid="op-prt-saveas", publish=True))
+    assert result.effect_status is EffectStatus.VERIFIED
+    assert result.publication_status is PublicationStatus.PUBLISHED
+    assert result.verified is True
+    assert target.read_bytes() == VALID_PRT
+
+    convert_target = tmp_path / "out2" / "converted.prt"
+    factory2 = FakeFactory(on_spawn=on_spawn)
+    executor2 = HeadlessExecutor(_config(
+        tmp_path / "conv", factory=factory2))
+    source2 = _make_source(tmp_path / "conv", "model.prt", body=VALID_PRT)
+    result2 = executor2.run(ConvertProjectRequest(
+        source_path=str(source2), target_path=str(convert_target),
+        opid="op-prt-convert", publish=True))
+    assert result2.effect_status is EffectStatus.VERIFIED
+    assert result2.publication_status is PublicationStatus.PUBLISHED
+    assert result2.verified is True
+    assert convert_target.read_bytes() == VALID_PRT
+
+
+def test_prt_garbage_zlib_not_verified_or_published(tmp_path):
+    source = _make_source(tmp_path, "model.xprt", body=VALID_XPRT)
+    target = tmp_path / "out" / "saved.prt"
+    garbage = zlib.compress(b"garbage bytes, not a project")
+
+    def on_spawn(request):
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        with open(staged_out, "wb") as handle:
+            handle.write(garbage)
+
+    factory = FakeFactory(on_spawn=on_spawn)
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(SaveAsRequest(
+        source_path=str(source), output_path=str(target),
+        opid="op-prt-garbage", publish=True))
+    assert result.process_status is ProcessStatus.COMPLETED
+    assert result.effect_status is EffectStatus.UNVERIFIED
+    assert result.publication_status is PublicationStatus.NOT_PUBLISHED
+    assert result.verified is False
+    assert "шапк" in result.error
+    assert not target.exists()
+
+    convert_target = tmp_path / "out-conv" / "converted.prt"
+    factory2 = FakeFactory(on_spawn=on_spawn)
+    executor2 = HeadlessExecutor(_config(
+        tmp_path / "conv-garbage", factory=factory2))
+    source2 = _make_source(
+        tmp_path / "conv-garbage", "model.prt", body=VALID_PRT)
+    result2 = executor2.run(ConvertProjectRequest(
+        source_path=str(source2), target_path=str(convert_target),
+        opid="op-prt-conv-garbage", publish=True))
+    assert result2.effect_status is EffectStatus.UNVERIFIED
+    assert result2.publication_status is PublicationStatus.NOT_PUBLISHED
+    assert result2.verified is False
+    assert not convert_target.exists()
+
+
+def test_run_project_expectations_rejected_for_non_text_output(tmp_path):
+    source = _make_source(tmp_path)
+    factory = FakeFactory()
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.xprt",),
+        expected_lines=("x",), opid="op-run-expect-xprt"))
+    assert result.verified is False
+    assert result.process_status is ProcessStatus.NOT_STARTED
+    assert result.effect_status is EffectStatus.FAILED
+    assert "текстов" in result.error
+    assert factory.calls == []
+
+    result2 = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.json",),
+        expected_text="{}", opid="op-run-expect-json"))
+    assert result2.verified is False
+    assert result2.process_status is ProcessStatus.NOT_STARTED
+    assert factory.calls == []
+
+
+def test_cleanup_unexpected_exception_keeps_journal_and_status(tmp_path,
+                                                               monkeypatch):
+    source = _make_source(tmp_path)
+    target = tmp_path / "out" / "converted.xprt"
+
+    def on_spawn(request):
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        with open(staged_out, "w", encoding="utf-8") as handle:
+            handle.write(VALID_XPRT)
+
+    def boom_cleanup(self):
+        raise RuntimeError("cleanup exploded")
+
+    monkeypatch.setattr(OperationWorkspace, "cleanup", boom_cleanup)
+    factory = FakeFactory(on_spawn=on_spawn)
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(ConvertProjectRequest(
+        source_path=str(source), target_path=str(target),
+        opid="op-cleanup-boom", publish=True))
+    assert result.publication_status is (
+        PublicationStatus.PUBLISHED_CLEANUP_FAILED)
+    assert result.cleanup_status in (
+        CleanupStatus.INCOMPLETE, CleanupStatus.UNKNOWN)
+    assert result.blocks_new_writes is True
+    assert result.verified is False
+    assert any("RuntimeError" in item for item in result.warnings)
+    record = OperationJournal(str(tmp_path / "journal")).load_record(
+        "op-cleanup-boom")
+    assert record is not None
+    assert record.published_with_cleanup_failure is True
+
+
+def test_workspace_depth_limit_is_cleanup_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace_mod, "MAX_TREE_DEPTH", 2)
+    ws = OperationWorkspace.create(
+        "op-depth",
+        policy=WorkspacePolicy(txn_root=str(tmp_path / "txn")))
+    nested = ws.root
+    for name in ("a", "b", "c"):
+        nested = os.path.join(nested, name)
+        os.makedirs(nested)
+    try:
+        with pytest.raises(Exception) as excinfo:
+            ws.cleanup()
+        assert "глуб" in str(excinfo.value)
+    finally:
+        shutil.rmtree(ws.root, ignore_errors=True)
 
 
 # ── вспомогательные API ──────────────────────────────────────────

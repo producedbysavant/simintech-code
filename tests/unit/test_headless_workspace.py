@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import pytest  # noqa: E402
 
+from simintech_api.headless import workspace as workspace_mod  # noqa: E402
 from simintech_api.headless.workspace import (  # noqa: E402
     Fingerprint,
     OperationWorkspace,
@@ -514,3 +515,19 @@ def test_windows_junction_inside_publish_dir_rejected(tmp_path):
         assert not (tmp_path / "out" / "artifact.current.json").exists()
     finally:
         _remove_junction(link)
+
+
+def test_depth_limit_rejects_publish_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace_mod, "MAX_TREE_DEPTH", 2)
+    bundle = tmp_path / "bundle"
+    nested = bundle
+    for name in ("a", "b", "c"):
+        nested = nested / name
+        nested.mkdir(parents=True)
+    (nested / "file.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(PublicationError) as excinfo:
+        publish_directory(
+            str(bundle), str(tmp_path / "out" / "artifact"),
+            token="abcdef0123456789")
+    assert "глуб" in str(excinfo.value)
+    assert not (tmp_path / "out" / "artifact.current.json").exists()

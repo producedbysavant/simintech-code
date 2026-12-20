@@ -16,6 +16,11 @@ from simintech_api.headless.verify import (  # noqa: E402
 )
 
 TOKEN = "op-token-0123456789abcdef"
+VALID_XPRT = (
+    "<Header><project><page><object>"
+    "<class_name>`Усилитель`</class_name>"
+    "</object></page></project></Header>"
+)
 OPID = "op-verify-1"
 SHA = "a" * 64
 
@@ -45,6 +50,18 @@ def _fresh(path):
 
 def _stale(path):
     return path.stat().st_mtime_ns + 1_000_000_000
+
+
+def _binary_prt(visible=1, payload=b""):
+    declared = 139
+    header = bytearray(declared)
+    header[0:4] = declared.to_bytes(4, "little")
+    header[4] = 0
+    header[5] = 0
+    header[6] = 1
+    header[7] = 1
+    header[8] = visible
+    return zlib.compress(bytes(header) + payload, 9)
 
 
 class FakeClock:
@@ -284,18 +301,37 @@ def test_verify_result_xprt_valid_and_corrupted(tmp_path):
     assert not verify_result_file(str(wrong_root)).ok
 
 
-def test_verify_result_prt_requires_zlib_format(tmp_path):
+def test_verify_result_prt_binary_contract(tmp_path):
     good = tmp_path / "good.prt"
-    good.write_bytes(zlib.compress(
-        ("<Header><project><page><object>"
-         "<class_name>`Усилитель`</class_name>"
-         "</object></page></project></Header>").encode("utf-8")))
+    good.write_bytes(_binary_prt(1, b"project payload"))
     result = verify_result_file(
         str(good), expected_kind="prt", not_before_ns=_fresh(good))
     assert result.ok is True
     assert result.verified is True
     assert result.kind == "prt"
-    assert result.details["pages"] == 1
+    assert result.details["visible_flag"] == 1
+    assert result.details["declared_header"] == 139
+
+    hidden = tmp_path / "hidden.prt"
+    hidden.write_bytes(_binary_prt(0))
+    result = verify_result_file(str(hidden))
+    assert result.ok is True
+    assert result.verified is True
+    assert result.details["visible_flag"] == 0
+
+    minimal = tmp_path / "minimal.prt"
+    minimal.write_bytes(zlib.compress(
+        b"\x87\x00\x00\x00\x00\x00\x01\x01\x00" + b"\x00" * 8))
+    result = verify_result_file(str(minimal))
+    assert result.ok is True
+    assert result.verified is True
+
+    big = tmp_path / "big.prt"
+    big.write_bytes(_binary_prt(1, b"\x00" * (4 * 1024 * 1024)))
+    result = verify_result_file(str(big))
+    assert result.ok is True
+    assert result.verified is True
+    assert result.details["inflated_head"] <= 4096
 
     garbage = tmp_path / "garbage.prt"
     garbage.write_bytes(zlib.compress(b"arbitrary bytes, not a project"))
@@ -305,25 +341,34 @@ def test_verify_result_prt_requires_zlib_format(tmp_path):
     assert result.error
     assert result.kind == "prt"
 
-    broken_xml = tmp_path / "broken.prt"
-    broken_xml.write_bytes(zlib.compress(
-        b"<Header><project><page>"))
-    result = verify_result_file(str(broken_xml))
+    xml_payload = tmp_path / "xml.prt"
+    xml_payload.write_bytes(zlib.compress(
+        b"<Header><project><page/></project></Header>"))
+    result = verify_result_file(str(xml_payload))
     assert result.ok is True
     assert result.verified is False
     assert result.error
 
-    wrong_root = tmp_path / "wrong.prt"
-    wrong_root.write_bytes(zlib.compress(
-        b"<root><page/></root>"))
-    result = verify_result_file(str(wrong_root))
+    short = tmp_path / "short.prt"
+    short.write_bytes(zlib.compress(b"1234"))
+    result = verify_result_file(str(short))
+    assert result.ok is True
+    assert result.verified is False
+    assert result.error
+
+    bad_visible = tmp_path / "badvis.prt"
+    bad_visible.write_bytes(_binary_prt(7))
+    result = verify_result_file(str(bad_visible))
     assert result.ok is True
     assert result.verified is False
 
-    no_page = tmp_path / "nopage.prt"
-    no_page.write_bytes(zlib.compress(
-        b"<Header><project/></Header>"))
-    result = verify_result_file(str(no_page))
+    bad_version = tmp_path / "badver.prt"
+    header = bytearray(_binary_prt(1))
+    raw = zlib.decompress(header)
+    raw = bytearray(raw)
+    raw[6] = 0
+    bad_version.write_bytes(zlib.compress(bytes(raw)))
+    result = verify_result_file(str(bad_version))
     assert result.ok is True
     assert result.verified is False
 
@@ -421,6 +466,49 @@ def test_verify_result_text_and_unknown_format(tmp_path):
         result = verify_result_file(str(link))
         assert not result.ok
         assert "ссылк" in result.error
+
+
+def test_expectations_fail_closed_for_non_text_formats(tmp_path):
+    xprt = tmp_path / "model.xprt"
+    xprt.write_text(VALID_XPRT, encoding="utf-8")
+    result = verify_result_file(
+        str(xprt), expected_lines=("one",))
+    assert result.ok is False
+    assert result.verified is False
+    assert "не применим" in result.error
+
+    data = tmp_path / "data.json"
+    data.write_text("{}", encoding="utf-8")
+    result = verify_result_file(
+        str(data), expected_text="{}")
+    assert result.ok is False
+    assert result.verified is False
+    assert "не применим" in result.error
+
+
+def test_verify_xprt_limits_depth_and_size(tmp_path, monkeypatch):
+    from simintech_api.headless import verify as verify_mod
+
+    deep = tmp_path / "deep.xprt"
+    deep.write_text(
+        "<Header><project><a><b><c><page/></c></b></a></project></Header>",
+        encoding="utf-8")
+    monkeypatch.setattr(verify_mod, "MAX_XPRT_DEPTH", 3)
+    result = verify_result_file(str(deep))
+    assert result.ok is False
+    assert result.verified is False
+    assert "вложенност" in result.error
+
+    big = tmp_path / "big.xprt"
+    big.write_text(
+        "<Header><project><page>" + ("x" * 500) + "</page></project></Header>",
+        encoding="utf-8")
+    monkeypatch.setattr(verify_mod, "MAX_XML_VERIFY_BYTES", 100)
+    monkeypatch.setattr(verify_mod, "MAX_XPRT_VERIFY_BYTES", 100)
+    result = verify_result_file(str(big))
+    assert result.ok is False
+    assert result.verified is False
+    assert "предел" in result.error
 
 
 def test_verify_result_extension_mismatch(tmp_path):
