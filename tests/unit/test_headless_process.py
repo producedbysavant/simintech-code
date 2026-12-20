@@ -223,6 +223,12 @@ def test_process_identity_matches_and_detects_pid_reuse():
     assert first.matches(other_exe) is False
     assert first.matches(other_pid) is False
     assert empty.matches(empty) is False
+    path_only = ProcessIdentity(100, None, EXE, "job:1")
+    assert path_only.matches(path_only) is False
+    assert first.matches(path_only) is False
+    assert path_only.matches(first) is False
+    assert ProcessIdentity(100, 10.0, "").matches(
+        ProcessIdentity(100, 10.0, "")) is True
 
 
 def test_spawn_request_validates_values():

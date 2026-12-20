@@ -20,7 +20,8 @@ from ..headless.profile import ProfileLease
 from ..model import TDataDescriptor
 from ..utils import job_object
 from ..utils.job_object import close_handle, is_process_alive
-from ..utils.processes import (get_mmain_pids, process_identity,
+from ..utils.processes import (get_mmain_pids,
+                               normalize_executable_path, process_identity,
                                terminate_owned_process)
 
 #: Сколько ждать самоухода процесса сессии после release, прежде чем бить kill.
@@ -45,6 +46,10 @@ _ERROR_INVALID_DATA = 13
 #: Код диагностики неожиданного отказа при назначении в job.
 _ERROR_JOB_ATTACH_FAILED = 1
 
+#: Допуск сравнения времени создания процесса при проверке идентичности
+#: (совпадает с `ProcessIdentity` в headless-ядре).
+_IDENTITY_TIME_TOLERANCE = 0.001
+
 
 def _existed_before(created_at: Optional[float], started_at: float) -> bool:
     """Процесс создан до начала активации, значит, он не может быть нашим.
@@ -58,9 +63,13 @@ def _existed_before(created_at: Optional[float], started_at: float) -> bool:
 
 
 def _identity_has_proof(identity: Optional[ProcessIdentity]) -> bool:
-    """Есть ли у идентичности данные, по которым можно доказать тот же процесс."""
-    return (identity is not None
-            and (identity.created_at is not None or bool(identity.executable)))
+    """Доказана ли идентичность временем создания процесса.
+
+    Одного пути исполняемого файла (`mmain.exe`) недостаточно: чужой процесс
+    с тем же именем и тем же PID после переиспользования совпал бы по пути.
+    Без времени создания идентичность считается неподтверждённой.
+    """
+    return identity is not None and identity.created_at is not None
 
 
 def _lookup_process_identity(
@@ -76,6 +85,39 @@ def _lookup_process_identity(
         return process_identity(pid)
     except Exception:                                          # noqa: BLE001
         return None
+
+
+def _identity_relation(
+        expected: ProcessIdentity,
+        info: Optional[Tuple[Optional[float], str]]) -> str:
+    """Сравнить ожидаемую идентичность с текущими данными процесса.
+
+    Возвращает `alive` при подтверждённом совпадении, `gone` только при
+    доказанном расхождении (PID переиспользован другим процессом) и `unknown`,
+    если нужное поле не читается: отсутствие времени создания или пути не
+    доказывает, что наш процесс исчез. Расхождение считается доказанным,
+    только когда поле есть с обеих сторон и значения различаются.
+    """
+    if expected.created_at is None or info is None:
+        return "unknown"
+    created_at, executable = info
+    executable = executable or ""
+    if created_at is None:
+        if (expected.executable and executable
+                and normalize_executable_path(expected.executable)
+                != normalize_executable_path(executable)):
+            return "gone"
+        return "unknown"
+    if abs(float(expected.created_at) - float(created_at)) > (
+            _IDENTITY_TIME_TOLERANCE):
+        return "gone"
+    if expected.executable:
+        if not executable:
+            return "unknown"
+        if (normalize_executable_path(expected.executable)
+                != normalize_executable_path(executable)):
+            return "gone"
+    return "alive"
 
 
 def _owned_state(identity: Optional[ProcessIdentity]) -> str:
@@ -97,11 +139,7 @@ def _owned_state(identity: Optional[ProcessIdentity]) -> str:
     info = _lookup_process_identity(pid)
     if info is None:
         return "unknown"
-    current = ProcessIdentity(
-        pid=pid, created_at=info[0], executable=info[1] or "")
-    if identity.matches(current):
-        return "alive"
-    return "gone"
+    return _identity_relation(identity, info)
 
 
 def _wait_owned_gone(identity: ProcessIdentity, timeout: float) -> bool:
@@ -198,6 +236,10 @@ class COMClient:
         # доказывает, что процесс был запущен этим клиентом.
         self._session_pid: Optional[int] = None
         self._ownership = SessionOwnership.UNKNOWN
+        # Создавался ли COM-объект в этом подключении: освобождение последней
+        # ссылки не гарантирует завершение mmain, поэтому при неизвестном PID
+        # профиль нельзя отпускать как подтверждённо очищенный.
+        self._server_created = False
         # Идентичность процесса сессии (PID, время создания, путь), снятая
         # при connect: по ней подтверждается владение при назначении в job и
         # завершении, и по ней же отличается свой процесс от чужого с тем же
@@ -270,9 +312,12 @@ class COMClient:
             new = raw[len(previous):]
         else:
             new = raw
-        self._lease_warnings = raw
         for text in new:
             warnings.warn(str(text), UserWarning, stacklevel=2)
+        # Запоминается только после успешного предупреждения: если фильтр
+        # warnings-as-errors прервал connect, повторная попытка снова обязана
+        # донести предупреждение, а не промолчать о нём.
+        self._lease_warnings = raw
 
     def connect(self) -> "COMClient":
         """Подключиться к COM-серверу SimInTech.
@@ -325,14 +370,20 @@ class COMClient:
 
         self._refuse_if_lease_blocked()
         lease = self._ensure_lease()
-        lease.acquire()
-        self._lease_held = True
-        self._lease_thread = threading.get_ident()
-        self._lease_blocked_reason = ""
-        self._report_new_lease_warnings(lease)
-
         server_created = False
+        lease_acquired = False
+        self._server_created = False
         try:
+            lease.acquire()
+            lease_acquired = True
+            self._lease_held = True
+            self._lease_thread = threading.get_ident()
+            self._lease_blocked_reason = ""
+            # Предупреждение аренды (WAIT_ABANDONED) может стать исключением
+            # при фильтре warnings-as-errors: оно обязано пройти внутри
+            # защищённого блока, иначе аренда осталась бы занятой без сервера.
+            self._report_new_lease_warnings(lease)
+
             # Snapshot до COM-активации нужен, чтобы не принять
             # уже существующий GUI-экземпляр за управляемый процесс.
             before_pids = get_mmain_pids()
@@ -367,6 +418,7 @@ class COMClient:
                     f"установлен и выполнен: bin\\mmain.exe /regserver"
                 ) from last_error
             server_created = True
+            self._server_created = True
 
             # PID нужен до любых session-wide настроек. При attach к GUI мы не
             # меняем Silent/NoClose: подключённая пользователем сессия не является
@@ -435,7 +487,7 @@ class COMClient:
                     self.disconnect()
                 except BaseException:                          # noqa: BLE001
                     pass
-            else:
+            elif lease_acquired:
                 self._release_lease(cleanup_confirmed=True)
             raise
 
@@ -510,6 +562,19 @@ class COMClient:
         # подтверждённо исчез, освобождать нечего; живой/нечитаемый процесс
         # оставляет профиль зарезервированным до сверки (fail-closed).
         if pid is None or pid <= 0:
+            if self._server_created:
+                # COM-объект создан, а PID получить не удалось: отпускание
+                # последней COM-ссылки не гарантирует завершение mmain
+                # (automation/com-api.md), поэтому очистка не подтверждена и
+                # аренда профиля остаётся удержанной до сверки.
+                reason = (
+                    "COM-сервер создан, но PID процесса не получен: "
+                    "завершение не подтверждено; аренда профиля оставлена "
+                    "до сверки")
+                self._lease_blocked_reason = reason
+                self._release_lease(cleanup_confirmed=False,
+                                    cleanup_error=reason)
+                return
             self._release_lease(cleanup_confirmed=True)
             return
         if identity is not None and _owned_state(identity) == "gone":
@@ -703,6 +768,7 @@ class COMClient:
         self._session_pid = None
         self._ownership = SessionOwnership.UNKNOWN
         self._session_identity = None
+        self._server_created = False
 
     # ─── Уборка процесса (job-объект) ───────────────────────────────
 

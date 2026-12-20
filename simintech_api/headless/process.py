@@ -117,17 +117,20 @@ class ProcessIdentity:
     job_id: Optional[str] = None
 
     def matches(self, other: "ProcessIdentity") -> bool:
-        """Тот ли это процесс (PID мог быть переиспользован ОС)."""
+        """Тот ли это процесс (PID мог быть переиспользован ОС).
+
+        Доказательством служит время создания процесса: без него совпадение
+        одного PID или пути к `mmain.exe` не отличает свой процесс от чужого,
+        переиспользовавшего PID. Путь, если он задан у ожидаемой
+        идентичности, сравнивается дополнительно.
+        """
         if self.pid != other.pid:
             return False
-        compared = False
-        if self.created_at is not None:
-            if other.created_at is None:
-                return False
-            if abs(float(self.created_at) - float(other.created_at)) > (
-                    _IDENTITY_TIME_TOLERANCE):
-                return False
-            compared = True
+        if self.created_at is None or other.created_at is None:
+            return False
+        if abs(float(self.created_at) - float(other.created_at)) > (
+                _IDENTITY_TIME_TOLERANCE):
+            return False
         if self.executable:
             if not other.executable:
                 return False
@@ -135,8 +138,7 @@ class ProcessIdentity:
                     self.executable) != _normalize_executable(
                         other.executable):
                 return False
-            compared = True
-        return compared
+        return True
 
 
 @dataclass(frozen=True)

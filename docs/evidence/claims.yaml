@@ -929,20 +929,42 @@
   reproduction: 'Ручной запуск `mmain.exe` (окно, без `-Embedding`): `GetProcessID()` вернул PID существующего процесса, нового процесса не появилось. Наоборот, у COM-экземпляров 9 попыток активации при живых процессах (остатки после release, остаток после гибели клиента, процесс с активным клиентом) — все 9 дали новый процесс'
   tests: []
 - id: com-session-ownership-and-managed-shutdown
-  statement: Владение процессом COM-сессии подтверждается снимками `get_mmain_pids()` до и после `connect()`; `shutdown()` завершает только свой процесс (release → ожидание exact PID → точечное завершение)
+  statement: Владение процессом COM-сессии подтверждается снимками `get_mmain_pids()` до и после `connect()` (PID, появившийся между снимками, - OWNED; существовавший до подключения - EXTERNAL; неподтверждённый - UNKNOWN); управляемое завершение касается только своего процесса и не завершает EXTERNAL
   status: live-verified
   source:
     type: live-com
-    ref: simintech_api/core/com_client.py, `SessionOwnership`/`shutdown`; automation/com-api.md, раздел «Жизненный цикл процесса»
+    ref: simintech_api/core/com_client.py, `SessionOwnership`; automation/com-api.md, раздел «Жизненный цикл процесса»
   environment:
     product: SimInTech64
     version: 2.26.6.23
     observed_at: '2026-10-02'
-  reproduction: 'Классификация: PID, появившийся между снимками, — `OWNED`; существовавший до подключения — `EXTERNAL`; неподтверждённый — `UNKNOWN`; завершается только `OWNED`. Живой тест: connect → `session_pid`/`ownership` совпали с наблюдением, `shutdown()` убрал процесс (PID исчез из `get_mmain_pids()`). EXTERNAL-сценарий (GUI-экземпляр) проверен пробой на стенде: attach → `ownership=EXTERNAL` → `shutdown()` → процесс жив'
+  reproduction: 'Классификация: PID, появившийся между снимками, - `OWNED`; существовавший до подключения - `EXTERNAL`; неподтверждённый - `UNKNOWN`; завершается только `OWNED`. Живой тест: connect -> `session_pid`/`ownership` совпали с наблюдением, управляемое завершение убрало процесс (PID исчез из `get_mmain_pids()`). EXTERNAL-сценарий (GUI-экземпляр) проверен пробой на стенде: attach -> `ownership=EXTERNAL` -> управляемое завершение -> процесс жив'
   tests:
   - file: tests/integration/test_lifecycle.py
     id: test_connect_disconnect
     kind: live
+- id: com-profile-lease-and-identity-shutdown
+  statement: 'COM-клиент берёт общую аренду профиля (`ProfileLease`) до `CreateObject`; назначение в job и завершение идут только по `ProcessIdentity` с обязательным временем создания: путь без времени не доказательство, нечитаемое поле даёт неизвестность, доказанное расхождение времени или пути не завершает чужой процесс и не подтверждает очистку'
+  status: code-confirmed
+  source:
+    type: source-code
+    ref: simintech_api/core/com_client.py; simintech_api/headless/process.py; automation/com-api.md, раздел «Жизненный цикл процесса»
+  tests:
+  - file: tests/unit/test_com_client.py
+    id: test_connect_path_only_identity_is_not_ownership_proof
+    kind: unit-fake
+  - file: tests/unit/test_com_client.py
+    id: test_identity_missing_field_is_unknown_not_gone
+    kind: unit-fake
+  - file: tests/unit/test_com_client.py
+    id: test_connect_busy_profile_refused_before_create_object
+    kind: unit-fake
+  - file: tests/unit/test_com_client.py
+    id: test_connect_server_without_pid_keeps_lease_blocked
+    kind: unit-fake
+  - file: tests/unit/test_headless_process.py
+    id: test_process_identity_matches_and_detects_pid_reuse
+    kind: unit-fake
 - id: job-object-reaps-owned-process-on-owner-death
   statement: Процесс OWNED-сессии назначается в job-объект с `KILL_ON_JOB_CLOSE`, и смерть процесса-клиента снимает его силами ядра — без своего запуска `mmain` и без сторожа-процесса
   status: live-verified

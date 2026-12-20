@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import types
+import warnings
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
@@ -35,13 +36,17 @@ class FakeLease:
     """Подменная аренда профиля: поток-владелец, busy, предупреждения."""
 
     def __init__(self, *, warnings=(), busy=False):
-        self.warnings = tuple(warnings)
+        self._warnings = tuple(warnings)
         self.busy = busy
         self.acquired = False
         self.acquire_calls = 0
         self.release_calls = []
         self.diagnostic_error = ""
         self._owner_thread = None
+
+    @property
+    def warnings(self):
+        return self._warnings
 
     def acquire(self):
         self.acquire_calls += 1
@@ -1337,3 +1342,155 @@ def test_job_guard_refuses_foreign_process_with_same_pid(monkeypatch):
     assert assigned == []
     assert client.job_handle is None
     assert client.job_error != 0
+
+
+def test_connect_path_only_identity_is_not_ownership_proof(monkeypatch):
+    """Путь mmain.exe без времени создания не доказывает тот же процесс."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(
+        cc, "process_identity", lambda pid: (None, FAKE_EXECUTABLE))
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
+    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
+    assigned = []
+    monkeypatch.setattr(cc.job_object, "assign_process_handle",
+                        lambda job, proc: assigned.append(proc) or (True, 0))
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+
+    assert client.ownership is SessionOwnership.OWNED
+    assert client.session_identity is not None
+    assert client.session_identity.created_at is None
+    assert assigned == []
+    assert client.job_handle is None
+    assert client.job_error != 0
+
+    assert client.shutdown() is False
+    assert terminated == []
+    assert lease.acquired is True
+    assert lease.release_calls[-1][0] is False
+
+
+@pytest.mark.parametrize("current", [
+    (None, FAKE_EXECUTABLE),
+    (FAKE_CREATED_AT, ""),
+], ids=["missing-creation-time", "missing-executable"])
+def test_identity_missing_field_is_unknown_not_gone(monkeypatch, current):
+    """Нечитаемое поле идентичности живого процесса - unknown, не исчезновение.
+
+    Ни отсутствие времени создания, ни отсутствие пути у текущего чтения не
+    доказывают, что свой процесс умер: disconnect не отпускает аренду, а
+    shutdown не завершает процесс и возвращает False.
+    """
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
+    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+    # После connect текущее чтение идентичности теряет одно поле.
+    monkeypatch.setattr(cc, "process_identity", lambda pid: current)
+
+    client.disconnect()
+    assert lease.acquired is True
+    assert lease.release_calls == []
+
+    assert client.shutdown() is False
+    assert terminated == []
+    assert lease.acquired is True
+    assert lease.release_calls[-1][0] is False
+    assert lease.diagnostic_error
+
+
+@pytest.mark.parametrize("getpid", ["raises", "zero"], ids=["raises", "zero"])
+def test_connect_server_without_pid_keeps_lease_blocked(monkeypatch, getpid):
+    """Созданный сервер без PID: очистка не подтверждена, аренда не снята."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    if getpid == "raises":
+        def fail_pid():
+            raise RuntimeError("GetProcessID недоступен")
+        monkeypatch.setattr(fake, "GetProcessID", fail_pid)
+    else:
+        monkeypatch.setattr(fake, "GetProcessID", lambda: 0)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    client.connect()
+
+    assert created == ["mmain.MVTU_Server"]
+    assert client.ownership is SessionOwnership.UNKNOWN
+    assert client.session_pid in (None, 0)
+    assert client._server_created is True
+
+    client.disconnect()
+    assert lease.acquired is True
+    assert lease.release_calls
+    assert all(confirmed is False
+               for confirmed, _ in lease.release_calls)
+    assert lease.diagnostic_error
+
+    assert client.shutdown() is False
+    assert lease.acquired is True
+    assert all(confirmed is False
+               for confirmed, _ in lease.release_calls)
+
+
+def test_connect_warning_as_error_releases_lease_without_server(monkeypatch):
+    """warnings-as-errors на WAIT_ABANDONED не оставляет аренду без сервера."""
+    fake = FakeServer()
+    lease = FakeLease(warnings=(
+        "WAIT_ABANDONED: прежний держатель замка профиля завершился аварийно",
+    ))
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with pytest.raises(UserWarning):
+            client.connect()
+
+    assert created == []
+    assert client.connected is False
+    assert lease.acquired is False
+    assert lease.release_calls == [(True, "")]
+
+
+def test_connect_broken_lease_warnings_releases_lease_without_server(monkeypatch):
+    """Сбой чтения warnings аренды освобождает аренду до CreateObject."""
+    class BrokenWarningsLease(FakeLease):
+        @property
+        def warnings(self):
+            raise RuntimeError("warnings недоступны")
+
+    fake = FakeServer()
+    lease = BrokenWarningsLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    with pytest.raises(RuntimeError, match="warnings"):
+        client.connect()
+
+    assert created == []
+    assert client.connected is False
+    assert lease.acquired is False
+    assert lease.release_calls == [(True, "")]
