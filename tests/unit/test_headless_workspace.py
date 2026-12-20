@@ -767,3 +767,27 @@ def test_audit_pak_scans_member_contents(tmp_path):
     result = workspace_mod.audit_project_outputs_result(str(pak))
     assert result.status == workspace_mod.AUDIT_FORBIDDEN
     assert any(item.kind == "absolute" for item in result.findings)
+
+
+def test_audit_pak_rejects_symlink_member_outside(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    outside = tmp_path / "outside.prt"
+    header = bytearray(135)
+    header[0:4] = (135).to_bytes(4, "little")
+    header[8] = 1
+    outside.write_bytes(zlib.compress(
+        bytes(header) + b"<Header><project><page/></project></Header>"))
+    link = src / "member.prt"
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink недоступен")
+    pak = src / "pack.pak"
+    pak.write_text(
+        "[Form]\nRect.L=0\n[Common]\nRelativePath=1\n"
+        "[Files]\nCount=1\n0=member.prt\n[Active]\n0=1\n"
+        "[TimeSync]\n0=1\n", encoding="utf-8-sig")
+    result = workspace_mod.audit_project_outputs_result(str(pak))
+    assert result.status == workspace_mod.AUDIT_FORBIDDEN
+    assert any("ссылк" in item.detail for item in result.findings)

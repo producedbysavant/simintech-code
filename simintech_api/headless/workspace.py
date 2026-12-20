@@ -772,6 +772,8 @@ def _audit_pak_paths(
             f"пакет не разобран для анализа путей: {type(exc).__name__}")
     findings: List[OutputFinding] = []
     resolved_members: List[Path] = []
+    pack_root = os.path.realpath(
+        os.path.dirname(os.path.abspath(project_path)))
     for project in pack.projects:
         name = str(project.name)
         resolved = pack.resolve(project)
@@ -784,8 +786,25 @@ def _audit_pak_paths(
             findings.append(OutputFinding(
                 path=project_path, kind="absolute", value=name,
                 detail="участник пакета вне разрешённого каталога"))
+        elif _is_reparse_or_link(str(resolved)) or _has_symlink_component(
+                str(resolved)):
+            findings.append(OutputFinding(
+                path=project_path, kind="absolute", value=name,
+                detail="участник пакета содержит ссылку или junction"))
         else:
-            resolved_members.append(resolved)
+            resolved_real = os.path.realpath(str(resolved))
+            try:
+                inside = os.path.commonpath(
+                    [resolved_real, pack_root]) == pack_root
+            except ValueError:
+                inside = False
+            if not inside:
+                findings.append(OutputFinding(
+                    path=project_path, kind="absolute", value=name,
+                    detail="участник пакета вне разрешённого каталога "
+                           "(символьная ссылка)"))
+            else:
+                resolved_members.append(resolved)
     if findings:
         return ProjectAuditResult(
             AUDIT_FORBIDDEN, tuple(findings), "найдены недопустимые пути")
