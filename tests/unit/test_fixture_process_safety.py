@@ -70,6 +70,12 @@ def test_tests_have_no_kill_by_name_or_pid_difference():
         assert "taskkill" not in source.lower(), f"{path}: найден taskkill"
 
 
+def _fixture_marker(value):
+    """Маркер фикстуры pytest 7 (`_pytestfixturefunction`) или 9+."""
+    return (getattr(value, "_pytestfixturefunction", None)
+            or getattr(value, "_fixture_function_marker", None))
+
+
 def test_conftest_has_no_autouse_cleanup():
     """Autouse-уборки процессов и опасной очистки в conftest нет."""
     source = CONFTEST_PATH.read_text(encoding="utf-8")
@@ -77,11 +83,22 @@ def test_conftest_has_no_autouse_cleanup():
     assert ("SIMINTECH_" + "KILL_ALL_MMAIN") not in source
 
     conftest = _load_conftest()
+    inspected = []
     for name, value in vars(conftest).items():
-        marker = getattr(value, "_pytestfixturefunction", None)
+        marker = _fixture_marker(value)
         if marker is not None:
+            inspected.append(name)
             assert not getattr(marker, "autouse", False), (
                 f"фикстура {name} не должна быть autouse")
+    expected = {
+        "simintech_available",
+        "simintech_cli_available",
+        "mmain_baseline_pids",
+        "client",
+    }
+    assert expected <= set(inspected), (
+        f"не проверены фикстуры conftest: {sorted(expected - set(inspected))}; "
+        f"осмотрены: {sorted(inspected)}")
 
 
 def test_cli_and_com_markers_and_fixtures_are_separated():
