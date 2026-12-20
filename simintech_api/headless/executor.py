@@ -2654,7 +2654,7 @@ class HeadlessExecutor:
         effect = EffectStatus.UNVERIFIED
         if source_changed:
             effect = (
-                EffectStatus.PARTIAL if (proof or partial_proof)
+                EffectStatus.PARTIAL if (proof or partial_evidence)
                 else EffectStatus.FAILED)
             error = source_changed
         elif process_status is ProcessStatus.COMPLETED:
