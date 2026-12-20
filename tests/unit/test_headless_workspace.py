@@ -658,6 +658,12 @@ def test_audit_project_rejects_windows_traversal_and_fallback(tmp_path):
         str(project), allowed_roots=(str(allowed),))
     assert any(item.kind == "traversal" for item in fallback)
 
+    project.write_text(
+        "<Header><broken prefix C:/Temp/out.txt", encoding="utf-8")
+    fallback_abs = audit_project_outputs(
+        str(project), allowed_roots=(str(allowed),))
+    assert any(item.kind == "absolute" for item in fallback_abs)
+
 
 def test_make_writable_skips_symlink_and_hardlink(tmp_path):
     outside = tmp_path / "outside.txt"

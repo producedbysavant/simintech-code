@@ -583,6 +583,7 @@ def _text_values_from_xml(text: str) -> Tuple[str, ...]:
         root = ET.fromstring(text)
     except Exception:                                          # noqa: BLE001
         values.extend(find_absolute_references(text))
+        values.extend(_embedded_absolute_refs(text))
         values.extend(_embedded_relative_escapes(text))
         return tuple(values)
     for element in root.iter():
