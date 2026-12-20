@@ -76,6 +76,7 @@ files = [
     "simintech_api/csl_library.py",
     "simintech_api/dbconf.py",
     "simintech_api/exceptions.py",
+    "simintech_api/headless",
     "simintech_api/language.py",
     "simintech_api/layout/grid.py",
     "simintech_api/layout/placer.py",

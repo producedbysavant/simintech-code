@@ -43,6 +43,12 @@ _SYNCHRONIZE = 0x00100000
 _STILL_ACTIVE = 259
 #: Сдвиг между эпохой FILETIME (1601) и эпохой Unix (1970), в секундах.
 _FILETIME_EPOCH_OFFSET = 11644473600.0
+#: Права на поток: приостановить/возобновить (ResumeThread).
+_THREAD_SUSPEND_RESUME = 0x0002
+#: Снимок потоков для поиска главного потока своего процесса.
+_TH32CS_SNAPTHREAD = 0x00000004
+#: Коды ожидания Win32.
+_WAIT_OBJECT_0 = 0x0
 
 
 class _IoCounters(ctypes.Structure):
@@ -105,7 +111,7 @@ def assign_kill_on_close(pid: int) -> Tuple[Optional[int], int]:
     kernel32 = _kernel32()
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
-        return None, ctypes.get_last_error()
+        return None, _last_error()
 
     limits = _ExtendedLimitInformation()
     limits.BasicLimitInformation.LimitFlags = (
@@ -113,20 +119,20 @@ def assign_kill_on_close(pid: int) -> Tuple[Optional[int], int]:
     if not kernel32.SetInformationJobObject(
             job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             ctypes.byref(limits), ctypes.sizeof(limits)):
-        error = ctypes.get_last_error()
+        error = _last_error()
         kernel32.CloseHandle(job)
         return None, error
 
     process = kernel32.OpenProcess(
         _PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
     if not process:
-        error = ctypes.get_last_error()
+        error = _last_error()
         kernel32.CloseHandle(job)
         return None, error
 
     assigned = kernel32.AssignProcessToJobObject(job, process)
     if not assigned:
-        error = ctypes.get_last_error()
+        error = _last_error()
         kernel32.CloseHandle(process)
         kernel32.CloseHandle(job)
         return None, error
@@ -185,6 +191,29 @@ class _FileTime(ctypes.Structure):
                 ("dwHighDateTime", ctypes.c_uint32)]
 
 
+class _ThreadEntry32(ctypes.Structure):
+    """THREADENTRY32: запись снимка потоков процесса."""
+
+    _fields_ = [("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ThreadID", ctypes.c_uint32),
+                ("th32OwnerProcessID", ctypes.c_uint32),
+                ("tpBasePri", ctypes.c_int32),
+                ("tpDeltaPri", ctypes.c_int32),
+                ("dwFlags", ctypes.c_uint32)]
+
+
+def _last_error() -> int:
+    """Код последней ошибки Win32, безопасно вне Windows."""
+    getter = getattr(ctypes, "get_last_error", None)
+    if getter is None:
+        return 0
+    try:
+        return int(getter())
+    except Exception:                                          # noqa: BLE001
+        return 0
+
+
 def process_start_time(pid: int) -> Optional[float]:
     """Время создания процесса (секунды Unix) или None.
 
@@ -227,6 +256,191 @@ def process_start_time(pid: int) -> Optional[float]:
         kernel32.CloseHandle(handle)
 
 
+def create_kill_on_close_job() -> Tuple[Optional[int], int]:
+    """Создать job с `KILL_ON_JOB_CLOSE` до запуска процесса.
+
+    Returns:
+        ``(хэндл, 0)`` или ``(None, код)``. Вне Windows ``(None, 0)``.
+        Хэндл обязан жить, пока должен жить контроль над деревом.
+    """
+    if sys.platform != "win32":
+        return None, 0
+    kernel32 = _kernel32()
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None, _last_error()
+    limits = _ExtendedLimitInformation()
+    limits.BasicLimitInformation.LimitFlags = (
+        _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    if not kernel32.SetInformationJobObject(
+            job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(limits), ctypes.sizeof(limits)):
+        error = _last_error()
+        kernel32.CloseHandle(job)
+        return None, error
+    return int(job), 0
+
+
+def assign_process_handle(
+        job_handle: int, process_handle: int) -> Tuple[bool, int]:
+    """Назначить уже открытый хэндл своего процесса в job.
+
+    Принимает именно хэндл принадлежащего нам процесса (обычно
+    приостановленного до возобновления), а не PID.
+    """
+    if sys.platform != "win32":
+        return False, 0
+    if not job_handle or not process_handle:
+        return False, 0
+    kernel32 = _kernel32()
+    if not kernel32.AssignProcessToJobObject(job_handle, process_handle):
+        return False, _last_error()
+    return True, 0
+
+
+def terminate_job(job_handle: int, exit_code: int = 1) -> Tuple[bool, int]:
+    """Завершить только процессы собственного job'а."""
+    if sys.platform != "win32":
+        return False, 0
+    if not job_handle:
+        return False, 0
+    kernel32 = _kernel32()
+    if not kernel32.TerminateJobObject(job_handle, int(exit_code) & 0xFFFFFFFF):
+        return False, _last_error()
+    return True, 0
+
+
+def wait_for_job_empty(job_handle: int, timeout_s: float) -> bool:
+    """Дождаться исчезновения всех процессов job'а в пределах тайм-аута.
+
+    Job-объект сигнализирован, когда в нём не осталось активных процессов.
+    Вне Windows или без хэндла возвращает False: подтвердить нечего.
+    """
+    if sys.platform != "win32":
+        return False
+    if not job_handle:
+        return False
+    timeout_ms = max(0, int(round(float(timeout_s) * 1000)))
+    kernel32 = _kernel32()
+    wait = int(kernel32.WaitForSingleObject(job_handle, timeout_ms))
+    return wait == _WAIT_OBJECT_0
+
+
+def open_process_handle(
+        pid: int,
+        access: int = (_PROCESS_TERMINATE
+                       | _PROCESS_QUERY_LIMITED_INFORMATION),
+) -> Tuple[Optional[int], int]:
+    """Открыть процесс по PID для последующей проверки/завершения."""
+    if sys.platform != "win32" or pid <= 0:
+        return None, 0
+    kernel32 = _kernel32()
+    handle = kernel32.OpenProcess(access, False, pid)
+    if not handle:
+        return None, _last_error()
+    return int(handle), 0
+
+
+def process_identity_handle(
+        handle: int) -> Optional[Tuple[Optional[float], str]]:
+    """Время создания (секунды Unix) и путь исполняемого файла по хэндлу."""
+    if sys.platform != "win32" or not handle:
+        return None
+    kernel32 = _kernel32()
+    created = _FileTime()
+    exited = _FileTime()
+    kernel_time = _FileTime()
+    user_time = _FileTime()
+    start: Optional[float] = None
+    if kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited),
+            ctypes.byref(kernel_time), ctypes.byref(user_time)):
+        ticks = ((int(created.dwHighDateTime) << 32)
+                 | int(created.dwLowDateTime))
+        start = ticks / 10_000_000.0 - _FILETIME_EPOCH_OFFSET
+    executable = ""
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.c_uint32(len(buffer))
+    if kernel32.QueryFullProcessImageNameW(
+            handle, 0, buffer, ctypes.byref(size)):
+        executable = str(buffer.value)
+    if start is None and not executable:
+        return None
+    return start, executable
+
+
+def is_handle_alive(handle: int) -> bool:
+    """Жив ли процесс по собственному хэндлу (`GetExitCodeProcess`)."""
+    if sys.platform != "win32" or not handle:
+        return False
+    kernel32 = _kernel32()
+    code = ctypes.c_uint32()
+    if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+        return False
+    return code.value == _STILL_ACTIVE
+
+
+def terminate_process_handle(
+        handle: int, exit_code: int = 1) -> Tuple[bool, int]:
+    """Завершить процесс по собственному хэндлу (не по имени/PID)."""
+    if sys.platform != "win32" or not handle:
+        return False, 0
+    kernel32 = _kernel32()
+    if not kernel32.TerminateProcess(handle, int(exit_code) & 0xFFFFFFFF):
+        return False, _last_error()
+    return True, 0
+
+
+def wait_for_handle(handle: int, timeout_s: float) -> bool:
+    """Дождаться сигнализации хэндла процесса в пределах тайм-аута."""
+    if sys.platform != "win32" or not handle:
+        return False
+    timeout_ms = max(0, int(round(float(timeout_s) * 1000)))
+    kernel32 = _kernel32()
+    wait = int(kernel32.WaitForSingleObject(handle, timeout_ms))
+    return wait == _WAIT_OBJECT_0
+
+
+def resume_process(pid: int) -> Tuple[bool, int]:
+    """Возобновить главный поток собственного приостановленного процесса.
+
+    Процесс создан с `CREATE_SUSPENDED` и уже включён в job; только после
+    этого его потоки возобновляются. Возвращает ``(bool, код ошибки)``.
+    """
+    if sys.platform != "win32":
+        return False, 0
+    if pid <= 0:
+        return False, 0
+    kernel32 = _kernel32()
+    snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+    if not snapshot or int(snapshot) == 0xFFFFFFFFFFFFFFFF:
+        return False, _last_error()
+    entry = _ThreadEntry32()
+    entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+    resumed = False
+    error = 0
+    try:
+        ok = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while ok:
+            if int(entry.th32OwnerProcessID) == pid:
+                thread = kernel32.OpenThread(
+                    _THREAD_SUSPEND_RESUME, False,
+                    int(entry.th32ThreadID))
+                if thread:
+                    previous = int(kernel32.ResumeThread(thread))
+                    if previous != 0xFFFFFFFF:
+                        resumed = True
+                    else:
+                        error = _last_error()
+                    kernel32.CloseHandle(thread)
+            ok = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    if not resumed and not error:
+        error = _last_error()
+    return resumed, error
+
+
 def _kernel32() -> Any:
     """`kernel32` с прототипами нужных функций (`use_last_error=True`).
 
@@ -256,4 +470,25 @@ def _kernel32() -> Any:
         ctypes.c_void_p, ctypes.c_void_p)
     kernel32.CloseHandle.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.TerminateProcess.restype = ctypes.c_int
+    kernel32.TerminateProcess.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    kernel32.QueryFullProcessImageNameW.argtypes = (
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_void_p)
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.CreateToolhelp32Snapshot.argtypes = (
+        ctypes.c_uint32, ctypes.c_uint32)
+    kernel32.Thread32First.restype = ctypes.c_int
+    kernel32.Thread32First.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.Thread32Next.restype = ctypes.c_int
+    kernel32.Thread32Next.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel32.OpenThread.restype = ctypes.c_void_p
+    kernel32.OpenThread.argtypes = (
+        ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    kernel32.ResumeThread.restype = ctypes.c_uint32
+    kernel32.ResumeThread.argtypes = (ctypes.c_void_p,)
     return kernel32
