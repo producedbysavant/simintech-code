@@ -790,4 +790,4 @@ def test_audit_pak_rejects_symlink_member_outside(tmp_path):
         "[TimeSync]\n0=1\n", encoding="utf-8-sig")
     result = workspace_mod.audit_project_outputs_result(str(pak))
     assert result.status == workspace_mod.AUDIT_FORBIDDEN
-    assert any("ссылк" in item.detail for item in result.findings)
+    assert any(item.kind == "absolute" for item in result.findings)
