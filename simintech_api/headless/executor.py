@@ -693,33 +693,6 @@ class HeadlessExecutor:
 
     # ── Публичные методы ──────────────────────────────────────────
 
-    def _check_duplicate_request(
-        self, intent: OperationIntent
-    ) -> Optional[OperationResult]:
-        if not intent.request_id:
-            return None
-        found = self.journal.find_request(intent.request_id)
-        if found is None:
-            return None
-        previous, record = found
-        if previous.request_fingerprint != intent.request_fingerprint:
-            raise CliValidationError(
-                "request_id уже использован с другими параметрами "
-                f"(операция {previous.opid}); измените request_id")
-        if record is None:
-            raise ReconciliationRequiredError(
-                "операция с этим request_id уже начата и не завершена: "
-                "нужна сверка журнала",
-                opid=previous.opid,
-                reason="повтор request_id без итога предыдущей операции")
-        if record.blocks_new_writes:
-            raise ReconciliationRequiredError(
-                "предыдущая операция с этим request_id заблокировала новые "
-                "записи до сверки журнала",
-                opid=previous.opid,
-                reason=record.error or "статус предыдущей операции")
-        return _result_from_record(record)
-
     def run(self, request: Request) -> OperationResult:
         """Выполнить запрос под арендой профиля и журналом."""
         if not isinstance(request, (
@@ -757,9 +730,6 @@ class HeadlessExecutor:
             expected_artifacts=_request_expected_artifacts(request),
             parameters=self._intent_parameters(request),
         )
-        replay = self._check_duplicate_request(intent)
-        if replay is not None:
-            return replay
         state = _ExecState(
             opid=opid,
             request_id=request_id,
@@ -779,7 +749,11 @@ class HeadlessExecutor:
             owner_file=self.config.profile_owner_file,
             state_file=self.config.profile_state_file,
         )
-        self.journal.begin(intent)
+        replay_record: Optional[JournalRecord] = None
+        begin_path, replay_record = self.journal.begin_or_replay(intent)
+        del begin_path
+        if replay_record is not None:
+            return _result_from_record(replay_record)
         result: Optional[OperationResult] = None
         pending: Optional[BaseException] = None
         lease_acquired = False

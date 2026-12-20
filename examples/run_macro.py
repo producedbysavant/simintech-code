@@ -18,6 +18,7 @@ import argparse
 import os
 import signal
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Optional, Sequence
@@ -67,7 +68,20 @@ def _write_manifest(path: Path, result) -> None:
     """Записать ограниченный публичный манифест операции."""
     manifest = result.public_manifest()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(manifest.to_json(indent=2) + "\n", encoding="utf-8")
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(manifest.to_json(indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    except BaseException:
+        try:
+            os.remove(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _emit_lines(stdout: str, stderr: str, log) -> None:

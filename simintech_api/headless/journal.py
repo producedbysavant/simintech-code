@@ -36,7 +36,11 @@ from typing import (
 )
 
 from .args import validate_opid
-from .errors import JournalError, ReconciliationRequiredError
+from .errors import (
+    CliValidationError,
+    JournalError,
+    ReconciliationRequiredError,
+)
 from .protocol import (
     ArtifactRecord,
     OperationResult,
@@ -611,6 +615,43 @@ class OperationJournal:
             result.append(name)
         return tuple(result)
 
+    def _write_intent_locked(
+        self,
+        intent: OperationIntent,
+        *,
+        check_reconciliation: bool = True,
+    ) -> str:
+        if check_reconciliation and intent.modifying:
+            state = self.reconciliation_state()
+            if state.blocks_new_writes:
+                first_opid = (
+                    state.blocked_opids[0]
+                    if state.blocked_opids
+                    else state.incomplete_opids[0]
+                    if state.incomplete_opids
+                    else state.unknown_outcomes[0]
+                    if state.unknown_outcomes
+                    else None)
+                raise ReconciliationRequiredError(
+                    f"новые записи заблокированы до сверки журнала: "
+                    f"{state.reason}",
+                    opid=first_opid,
+                    reason=state.reason,
+                )
+        intent_path = self.intent_path(intent.opid)
+        if os.path.exists(intent_path):
+            raise JournalError(
+                f"намерение операции {intent.opid} уже записано")
+        try:
+            _write_exclusive_json(
+                intent_path, intent.to_dict(), do_fsync=self._fsync)
+        except JournalError:
+            raise
+        except OSError as exc:
+            raise JournalError(
+                f"намерение не записано: {type(exc).__name__}") from exc
+        return intent_path
+
     def write_intent(
         self,
         intent: OperationIntent,
@@ -621,38 +662,53 @@ class OperationJournal:
         validate_opid(intent.opid)
         with self._lock:
             with _journal_process_lock(self.root):
-                if check_reconciliation and intent.modifying:
-                    state = self.reconciliation_state()
-                    if state.blocks_new_writes:
-                        first_opid = (
-                            state.blocked_opids[0]
-                            if state.blocked_opids
-                            else state.incomplete_opids[0]
-                            if state.incomplete_opids
-                            else state.unknown_outcomes[0]
-                            if state.unknown_outcomes
-                            else None)
-                        raise ReconciliationRequiredError(
-                            f"новые записи заблокированы до сверки журнала: "
-                            f"{state.reason}",
-                            opid=first_opid,
-                            reason=state.reason,
-                        )
-                intent_path = self.intent_path(intent.opid)
-                if os.path.exists(intent_path):
-                    raise JournalError(
-                        f"намерение операции {intent.opid} уже записано")
-                try:
-                    _write_exclusive_json(
-                        intent_path, intent.to_dict(),
-                        do_fsync=self._fsync)
-                except JournalError:
-                    raise
-                except OSError as exc:
-                    raise JournalError(
-                        f"намерение не записано: "
-                        f"{type(exc).__name__}") from exc
-                return intent_path
+                return self._write_intent_locked(
+                    intent, check_reconciliation=check_reconciliation)
+
+    def begin_or_replay(
+        self,
+        intent: OperationIntent,
+        *,
+        check_reconciliation: bool = True,
+    ) -> Tuple[str, Optional[JournalRecord]]:
+        """Атомарно зарезервировать opid или вернуть прежний итог request_id.
+
+        Проверка `request_id` и запись намерения выполняются в одной
+        межпроцессной критической секции: два одновременных запроса с одним
+        ключом не создадут две операции.
+        """
+        validate_opid(intent.opid)
+        with self._lock:
+            with _journal_process_lock(self.root):
+                if intent.request_id:
+                    found = self.find_request(intent.request_id)
+                    if found is not None:
+                        previous, record = found
+                        if (previous.request_fingerprint
+                                != intent.request_fingerprint):
+                            raise CliValidationError(
+                                "request_id уже использован с другими "
+                                f"параметрами (операция {previous.opid}); "
+                                "измените request_id")
+                        if record is None:
+                            raise ReconciliationRequiredError(
+                                "операция с этим request_id уже начата и не "
+                                "завершена: нужна сверка журнала",
+                                opid=previous.opid,
+                                reason="повтор request_id без итога "
+                                       "предыдущей операции")
+                        if record.blocks_new_writes:
+                            raise ReconciliationRequiredError(
+                                "предыдущая операция с этим request_id "
+                                "заблокировала новые записи до сверки "
+                                "журнала",
+                                opid=previous.opid,
+                                reason=record.error or
+                                "статус предыдущей операции")
+                        return "", record
+                path = self._write_intent_locked(
+                    intent, check_reconciliation=check_reconciliation)
+                return path, None
 
     def begin(self, intent: OperationIntent, *,
               check_reconciliation: bool = True) -> str:

@@ -724,11 +724,19 @@ def _read_project_text_result(
         inflated, reason = _inflate_prt_bounded(raw, limit)
         if inflated is None:
             return None, reason
-        body = inflated
-        if len(inflated) >= 4:
-            declared = int.from_bytes(inflated[:4], "little")
-            if 16 <= declared <= len(inflated):
-                body = inflated[declared:]
+        if len(inflated) < 9:
+            return None, "распакованный .prt короче шапки"
+        declared = int.from_bytes(inflated[:4], "little")
+        if not (16 <= declared <= 0xFFFF) or declared > len(inflated):
+            return None, (
+                "шапка .prt вне допустимого диапазона или длиннее файла")
+        header_text = inflated[:declared].replace(
+            b"\x00", b" ").decode("latin-1")
+        if (find_absolute_references(header_text)
+                or _embedded_absolute_refs(header_text)
+                or _embedded_relative_escapes(header_text)):
+            return None, "в шапке .prt найдены ссылки на пути"
+        body = inflated[declared:]
         try:
             text = decode_text_bytes(body)
         except UnicodeDecodeError as exc:
@@ -746,6 +754,34 @@ def _read_project_text(path: str, max_bytes: Optional[int]) -> Optional[str]:
     return text
 
 
+def _audit_pak_paths(project_path: str) -> ProjectAuditResult:
+    from simintech_api.exceptions import PackError
+    from simintech_api.pak import load_pack
+
+    try:
+        pack = load_pack(Path(project_path))
+    except (PackError, OSError) as exc:
+        return ProjectAuditResult(
+            AUDIT_UNVERIFIABLE, (),
+            f"пакет не разобран для анализа путей: {type(exc).__name__}")
+    findings: List[OutputFinding] = []
+    for project in pack.projects:
+        name = str(project.name)
+        if is_network_path(name):
+            findings.append(OutputFinding(
+                path=project_path, kind="network", value=name,
+                detail="сетевая ссылка участника пакета запрещена"))
+        elif is_absolute_path(name) or pack.resolve(project) is None \
+                or _looks_like_relative_escape(name):
+            findings.append(OutputFinding(
+                path=project_path, kind="absolute", value=name,
+                detail="участник пакета вне разрешённого каталога"))
+    if findings:
+        return ProjectAuditResult(
+            AUDIT_FORBIDDEN, tuple(findings), "найдены недопустимые пути")
+    return ProjectAuditResult(AUDIT_VERIFIED, (), "")
+
+
 def audit_project_outputs_result(
     project_path: str,
     *,
@@ -753,6 +789,8 @@ def audit_project_outputs_result(
     max_bytes: Optional[int] = None,
 ) -> ProjectAuditResult:
     """Проверить внешние пути проекта: verified, forbidden или unverifiable."""
+    if os.path.splitext(project_path)[1].lower() == ".pak":
+        return _audit_pak_paths(project_path)
     text, reason = _read_project_text_result(project_path, max_bytes)
     if text is None:
         return ProjectAuditResult(AUDIT_UNVERIFIABLE, (), reason)
@@ -783,11 +821,9 @@ def audit_project_outputs_result(
         return ProjectAuditResult(
             AUDIT_FORBIDDEN, tuple(findings), "найдены недопустимые пути")
     if not parsed:
-        suffix = os.path.splitext(project_path)[1].lower()
-        if suffix in (".xprt", ".xml", ".prt"):
-            return ProjectAuditResult(
-                AUDIT_UNVERIFIABLE, (),
-                "XML проекта не разобран для потокового анализа путей")
+        return ProjectAuditResult(
+            AUDIT_UNVERIFIABLE, (),
+            "XML проекта не разобран для потокового анализа путей")
     return ProjectAuditResult(AUDIT_VERIFIED, (), "")
 
 

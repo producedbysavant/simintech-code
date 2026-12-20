@@ -352,7 +352,12 @@ def test_audit_project_detects_absolute_in_zlib_prt(tmp_path):
         "<value>C:/Temp/out.txt</value></property>"
         "</object></page></project></Header>"
     )
-    path.write_bytes(zlib.compress(text.encode("utf-8")))
+    header = bytearray(135)
+    header[0:4] = (135).to_bytes(4, "little")
+    header[6:8] = b"\x01\x01"
+    header[8] = 1
+    path.write_bytes(zlib.compress(
+        bytes(header) + text.encode("utf-8")))
     findings = audit_project_outputs(str(path))
     assert findings
 
