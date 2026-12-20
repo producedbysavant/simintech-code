@@ -740,3 +740,46 @@ def test_line_and_label_are_not_eligible():
     """
     assert 101 not in ELIGIBLE_OBJECT_TYPES
     assert 108 not in ELIGIBLE_OBJECT_TYPES
+
+
+def test_probe_accepts_explicit_container_context():
+    """Явный container_id заменяет getcurrentcontainer в теле пробы."""
+    body = build_topology_probe(container_id=77)
+
+    assert "contid = 77;" in body
+    assert "getcurrentcontainer" not in body
+
+
+def test_probe_default_context_remains_page_compatible():
+    """Без явного контекста старый вызов сохраняет прежнюю форму тела."""
+    body = build_topology_probe()
+
+    assert "contid = getcurrentcontainer;" in body
+    assert "contid = 77;" not in body
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "77", 1.5])
+def test_probe_rejects_invalid_container_id(bad):
+    with pytest.raises(ValueError):
+        build_topology_probe(container_id=bad)
+
+
+def test_read_topology_passes_container_context_to_probe(tmp_path, monkeypatch):
+    from simintech_api.core import topology as core_topology
+    from simintech_api.script_probe import ProbeResult
+
+    calls = []
+
+    class FakeBridge:
+        def __init__(self, client, project_id):
+            pass
+
+        def run_probe(self, body, result_path):
+            calls.append(body)
+            return ProbeResult(lines=HAPPY.splitlines(), complete=True)
+
+    monkeypatch.setattr(core_topology, "ScriptBridge", FakeBridge)
+    core_topology.read_topology(
+        object(), 42, tmp_path / "t.txt", container_id=77)
+
+    assert calls == [build_topology_probe(container_id=77)]

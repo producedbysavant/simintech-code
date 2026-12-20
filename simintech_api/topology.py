@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, NamedTuple, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 from .exceptions import TopologyError
 
@@ -286,8 +286,29 @@ def _type_guard(variable: str) -> str:
     return " or ".join(f"({variable} = {value})" for value in ELIGIBLE_OBJECT_TYPES)
 
 
-def build_topology_probe() -> str:
+def _container_literal(container_id: Optional[int]) -> str:
+    """Проверить явный идентификатор контейнера и вернуть его литерал."""
+    if container_id is None:
+        return "getcurrentcontainer"
+    if isinstance(container_id, bool) or not isinstance(container_id, int):
+        raise ValueError(
+            "container_id: ожидается целый идентификатор контейнера, "
+            f"получено {container_id!r}")
+    if container_id <= 0:
+        raise ValueError(
+            "container_id: идентификатор контейнера должен быть "
+            f"положительным, получено {container_id!r}")
+    return str(container_id)
+
+
+def build_topology_probe(*, container_id: Optional[int] = None) -> str:
     """Тело пробы топологии — три фазы: объекты, порты, связи.
+
+    `container_id` задаёт явный контейнер (идентификатор страницы в теле
+    литералом). Без него сохраняется прежняя совместимая форма с
+    `getcurrentcontainer`: она рассчитана на скрипт страницы, а пригодность её
+    в глобальном макросе не проверена - функцию нельзя переносить туда без
+    пробы.
 
     Тело идёт в `ScriptBridge.run_probe`, который обернёт его в `if firststep`
     и добавит маркеры результата. Объявления `var` собраны в одну секцию в
@@ -450,6 +471,7 @@ def build_topology_probe() -> str:
     (`docs/superpowers/specs/2026-09-28-wire-level-and-coports.md`), а не правка
     константы.
     """
+    contid_expr = _container_literal(container_id)
     return (
         "  var contid: integer,\n"
         "      objid: integer,\n"
@@ -473,7 +495,7 @@ def build_topology_probe() -> str:
         "      peer_index: integer,\n"
         "      TAB: string;\n"
         '  TAB = chr(9);\n'
-        "  contid = getcurrentcontainer;\n"
+        f"  contid = {contid_expr};\n"
         "  objcnt = getobjcount(contid);\n"
         "\n"
         "  // фаза 1: объекты, прошедшие критерий допустимости\n"
