@@ -541,6 +541,41 @@ def test_example_run_to_file_rejects_wrong_lines(tmp_path, monkeypatch):
     assert not output.exists()
 
 
+@pytest.mark.parametrize(
+    "module_name, filename",
+    [("run_macro", "macro.txt"), ("run_pak", "model.pak")],
+)
+def test_examples_restore_signal_handler_on_adapter_error(
+        tmp_path, monkeypatch, module_name, filename):
+    module = _example_module(module_name)
+    target_file = tmp_path / filename
+    target_file.write_text("[Files]\n", encoding="utf-8")
+    previous_handler = object()
+    installed = []
+
+    def fake_getsignal(signum):
+        return previous_handler
+
+    def fake_signal(signum, handler):
+        installed.append((signum, handler))
+        return previous_handler
+
+    monkeypatch.setattr(module.signal, "getsignal", fake_getsignal)
+    monkeypatch.setattr(module.signal, "signal", fake_signal)
+
+    class FailingAdapter:
+        def __init__(self, *args, **kwargs):
+            raise FileNotFoundError("mmain.exe не найден")
+
+    monkeypatch.setattr(module, "CLIAdapter", FailingAdapter)
+
+    code = module.main([str(target_file)])
+
+    assert code == 2
+    assert len(installed) == 2
+    assert installed[-1] == (signal.SIGINT, previous_handler)
+
+
 def test_examples_have_no_direct_subprocess_or_implicit_com():
     for name in ("run_macro", "run_pak", "run_to_file"):
         module = _example_module(name)

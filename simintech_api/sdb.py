@@ -32,6 +32,7 @@ from .headless import (
     ProcessFactory,
     PublicationStatus,
 )
+from .headless.workspace import is_within
 from .pak import load_pack
 from .exceptions import PackError
 
@@ -413,6 +414,73 @@ def _select_pack_member(project_file: str) -> int:
     return chosen[0]
 
 
+def _find_child_local(elem: Any, name: str) -> Any:
+    """Найти дочерний элемент по локальному имени (без учёта пространств имён)."""
+    wanted = name.lower()
+    for child in list(elem):
+        tag = getattr(child, "tag", None)
+        if isinstance(tag, str) and tag.rsplit("}", 1)[-1].lower() == wanted:
+            return child
+    return None
+
+
+def _validate_sdb_artifact(path: Path) -> SignalDatabase:
+    """Разобрать XML как базу сигналов и проверить её структуру.
+
+    `SignalDatabase.from_xml` принимает любой хорошо сформированный XML
+    (например, `<foo/>`) и выставляет `is_loaded=True`. Здесь дополнительно
+    требуется корень `Header`/`root`/`database`, элемент `database` и хотя бы
+    одна `category`.
+    """
+    try:
+        tree = ET.parse(str(path))
+    except Exception as exc:                                   # noqa: BLE001
+        raise ValueError(
+            f"XML не разобран: {type(exc).__name__}: {exc}") from exc
+    root = tree.getroot()
+    root_tag = (
+        str(root.tag).rsplit("}", 1)[-1].lower()
+        if isinstance(root.tag, str) else "")
+    if root_tag == "database":
+        database = root
+    elif root_tag in ("header", "root"):
+        database = _find_child_local(root, "database")
+        if database is None:
+            raise ValueError(
+                "неожиданный XML базы сигналов: нет элемента database")
+    else:
+        raise ValueError(
+            f"неожиданный корень XML базы сигналов: "
+            f"{root_tag or root.tag!r}")
+    categories = [
+        child for child in list(database)
+        if isinstance(getattr(child, "tag", None), str)
+        and child.tag.rsplit("}", 1)[-1].lower() == "category"
+    ]
+    if not categories:
+        raise ValueError(
+            "неожиданный XML базы сигналов: в database нет категорий")
+    try:
+        database_obj = SignalDatabase.from_xml(path)
+    except Exception as exc:                                   # noqa: BLE001
+        raise ValueError(
+            f"XML не разобран: {type(exc).__name__}: {exc}") from exc
+    if not database_obj.is_loaded:
+        raise ValueError("XML не загружен в модель БД")
+    return database_obj
+
+
+def _remove_just_published(path: Path) -> str:
+    """Удалить только что опубликованный неподтверждённый файл."""
+    try:
+        path.unlink()
+        return ""
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
 def export_db_via_macro(
     project_file: str,
     output_path: str,
@@ -430,14 +498,22 @@ def export_db_via_macro(
     пакета выполняется только при ненулевом идентификаторе.
 
     Артефакт проверяется: существует, непуст, свежий (записан после начала
-    операции) и разбирается `SignalDatabase.from_xml`. При любой ошибке
-    выбрасывается `RuntimeError`, путь к несуществующему файлу не
+    операции), имеет структуру базы сигналов (корень Header/root или
+    database, элемент database и хотя бы одна category) и разбирается
+    `SignalDatabase.from_xml`. Если проверка не прошла, только что
+    опубликованный файл удаляется; путь к неподтверждённому файлу не
     возвращается.
+
+    Целевой файл должен лежать **вне каталога исходного проекта**: headless-
+    публикация запрещает запись в исходное дерево, поэтому
+    `export_db_via_macro("projects/model.prt", "projects/signals.xml")`
+    отклоняется ошибкой до запуска.
 
     Args:
         project_file: Путь к проекту (.prt/.xprt) или пакету (.pak)
         output_path: Путь для сохранения XML (целевой файл не должен
-            существовать: перезапись не запрашивается)
+            существовать и не должен находиться в каталоге исходного
+            проекта)
         mmain_path: Путь к mmain.exe (опционально)
         config: headless-конфигурация (тестовый шов)
         process_factory: фабрика процессов (тестовый шов)
@@ -456,6 +532,13 @@ def export_db_via_macro(
         raise RuntimeError(
             f"Ошибка экспорта БД: формат не поддержан: {shown}")
     target = Path(output_path)
+    source_abs = os.path.abspath(str(project_path))
+    target_abs = os.path.abspath(str(target))
+    if is_within(target_abs, os.path.dirname(source_abs)):
+        raise RuntimeError(
+            "Ошибка экспорта БД: целевой файл находится внутри каталога "
+            "исходного проекта; запись в исходное дерево запрещена, "
+            "укажите путь вне каталога проекта")
     if target.exists():
         raise RuntimeError(
             "Ошибка экспорта БД: целевой файл уже существует, "
@@ -497,23 +580,31 @@ def export_db_via_macro(
             result.process_status.value)
         raise RuntimeError(f"Ошибка экспорта БД: {detail}")
     try:
-        stat = target.stat()
-    except OSError as exc:
-        raise RuntimeError(
-            f"Ошибка экспорта БД: артефакт не найден: "
-            f"{type(exc).__name__}") from exc
-    if not target.is_file() or stat.st_size <= 0:
-        raise RuntimeError(
-            "Ошибка экспорта БД: артефакт отсутствует или пуст")
-    if stat.st_mtime_ns < before_ns:
-        raise RuntimeError(
-            "Ошибка экспорта БД: артефакт устаревший (записан до запуска)")
-    try:
-        database = SignalDatabase.from_xml(target)
-    except Exception as exc:                                   # noqa: BLE001
-        raise RuntimeError(
-            f"Ошибка экспорта БД: XML не разобран: "
-            f"{type(exc).__name__}: {exc}") from exc
-    if not database.is_loaded:
-        raise RuntimeError("Ошибка экспорта БД: XML не загружен в модель БД")
+        try:
+            stat = target.stat()
+        except OSError as exc:
+            raise RuntimeError(
+                f"Ошибка экспорта БД: артефакт не найден: "
+                f"{type(exc).__name__}") from exc
+        if not target.is_file() or stat.st_size <= 0:
+            raise RuntimeError(
+                "Ошибка экспорта БД: артефакт отсутствует или пуст")
+        if stat.st_mtime_ns < before_ns:
+            raise RuntimeError(
+                "Ошибка экспорта БД: артефакт устаревший "
+                "(записан до запуска)")
+        try:
+            _validate_sdb_artifact(target)
+        except Exception as exc:                               # noqa: BLE001
+            raise RuntimeError(f"Ошибка экспорта БД: {exc}") from exc
+    except Exception as exc:
+        cleanup_error = _remove_just_published(target)
+        message = str(exc)
+        if cleanup_error:
+            message += (
+                "; не удалось удалить неподтверждённый файл: "
+                f"{cleanup_error}")
+        if message == str(exc):
+            raise
+        raise RuntimeError(message) from exc
     return output_path

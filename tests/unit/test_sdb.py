@@ -629,6 +629,40 @@ def test_export_db_pak_missing_member_refuses_before_spawn(tmp_path):
     assert factory.calls == []
 
 
+@pytest.mark.parametrize("relative_target", ["signals.xml", "nested/signals.xml"])
+def test_export_db_refuses_target_inside_source_tree(tmp_path, relative_target):
+    source = _make_project(tmp_path)
+    out = source.parent / relative_target
+    factory = FakeFactory()
+
+    with pytest.raises(RuntimeError, match="исходн"):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert factory.calls == []
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("xml_text", [
+    "<foo/>",
+    "<Header><database/></Header>",
+    "<root><database><notcategory/></database></root>",
+    "<other><database><category><name>`X`</name></category></database></other>",
+])
+def test_export_db_rejects_wellformed_non_sdb_xml_without_publish(
+        tmp_path, xml_text):
+    source = _make_project(tmp_path)
+    out = tmp_path / "out" / "signals.xml"
+
+    def on_spawn(request, payload=xml_text):
+        _write_macro_results(request, xml_text=payload)
+
+    factory = FakeFactory(on_spawn=on_spawn)
+    with pytest.raises(RuntimeError, match="XML|database|категор"):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert not out.exists()
+
+
 def test_export_db_refuses_existing_stale_target(tmp_path):
     source = _make_project(tmp_path)
     out = tmp_path / "out" / "signals.xml"
