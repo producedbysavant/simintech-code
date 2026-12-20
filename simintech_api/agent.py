@@ -16,12 +16,95 @@
 
 from __future__ import annotations
 
+import importlib
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from .catalog import load_default_catalog
-from .core.com_client import COMClient
-from .core.project import Project
+
+if TYPE_CHECKING:
+    from .core.com_client import COMClient
+    from .core.project import Project
+
+#: Локальные команды, не требующие ни проекта, ни COM-клиента.
+_LOCAL_COMMAND_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("_cmd_help", r"^help$"),
+    ("_cmd_list_blocks", r"^(?:list|show)\s+blocks$"),
+)
+
+#: Регулярные выражения команд, требующих COM (проект/блоки/расчёт).
+#: Локальные команды и нераспознанный текст сюда не входят: они не обращаются
+#: к `self.client` и работают без COM и без comtypes.
+_COM_COMMAND_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("_cmd_new_project", r"^(?:create|new)\s+project\s+(.+)$"),
+    ("_cmd_open_project", r"^open\s+project\s+(.+)$"),
+    ("_cmd_close_project", r"^close\s+project$"),
+    ("_cmd_save_project", r"^save\s+project\s+(\S+\.xprt)$"),
+    ("_cmd_add_block",
+     r"^add\s+block\s+\"([^\"]+)\"(?:\s+as\s+(\w+))?"
+     r"(?:\s+at\s+\((-?[\d.]+)\s*,\s*(-?[\d.]+)\))?"
+     r"(?:\s+with\s+(.+))?$"),
+    ("_cmd_connect", r"^connect\s+([\w.]+)\s+to\s+([\w.]+)$"),
+    ("_cmd_run", r"^run(?:\s+for\s+([\d.]+)\s+seconds?)?$"),
+    ("_cmd_step", r"^step(?:\s+(\d+))?$"),
+    ("_cmd_stop", r"^stop$"),
+    ("_cmd_get_signal", r"^get\s+signal\s+\"([^\"]+)\"$"),
+    ("_cmd_set_signal",
+     r"^set\s+signal\s+\"([^\"]+)\"\s+to\s+(-?[\d.]+)$"),
+    ("_cmd_list_signals", r"^(?:list|show)\s+signals$"),
+)
+
+_COM_MODULE_ATTRS: Dict[str, Tuple[str, str]] = {
+    "COMClient": (".core.com_client", "COMClient"),
+    "Project": (".core.project", "Project"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Ленивый доступ к COM-обёрткам модуля (`agent.COMClient`, `agent.Project`).
+
+    Импорт `simintech_api.agent` не должен тянуть comtypes и COM: обёртки
+    загружаются только при явном обращении или в COM-команде.
+    """
+    target = _COM_MODULE_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(
+            f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr = target
+    module = importlib.import_module(module_name, __package__)
+    return getattr(module, attr)
+
+
+def _load_com_client() -> Any:
+    """Класс COMClient: явная подмена модуля/пакета важнее ленивого импорта."""
+    if "COMClient" in globals():
+        return globals()["COMClient"]
+    from . import COMClient
+    return COMClient
+
+
+def _load_project_class() -> Any:
+    """Класс Project с поддержкой подмены в тестах и ленивого импорта."""
+    if "Project" in globals():
+        return globals()["Project"]
+    from . import Project
+    return Project
+
+
+def command_needs_com(command: str) -> bool:
+    """Требует ли текстовая команда COM-сессию.
+
+    Локальная `help` и нераспознанный текст обрабатываются без клиента:
+    их разбор не обращается к `self.client` и работает без Windows/COM.
+    """
+    text = command.strip()
+    if not text:
+        return False
+    if any(re.match(pattern, text, re.IGNORECASE)
+           for _, pattern in _LOCAL_COMMAND_PATTERNS):
+        return False
+    return any(re.match(pattern, text, re.IGNORECASE)
+               for _, pattern in _COM_COMMAND_PATTERNS)
 
 
 class CommandResult:
@@ -45,14 +128,36 @@ class SimInTechAgent:
 
     Args:
         client: COM-клиент (уже подключённый) или None для авто-подключения.
-        auto_connect: подключиться автоматически при первой команде.
+        auto_connect: подключиться автоматически при первой COM-команде.
+            Сохранено для совместимости прямого конструктора; точки входа
+            (CLI) передают клиента и/или явный backend, а не полагаются на
+            неявное подключение.
+        backend: явный исполнитель. Только ``"com"`` (значение по умолчанию)
+            разрешает автоподключение COM для совместимости. Любое другое
+            значение (``"file"``, ``"cli"``, ``"auto"``) не создаёт COMClient
+            и отказывает COM-команде до любых COM-обращений.
+        executor: необязательный явный исполнитель нелокальных команд:
+            объект с ``execute(command)`` или вызываемый ``executor(command)``,
+            возвращающий ``CommandResult``. Заготовка для headless-маршрута;
+            локальная ``help`` обрабатывается самим агентом.
     """
 
-    def __init__(self, client: Optional[COMClient] = None,
-                 auto_connect: bool = True):
+    def __init__(self, client: Optional["COMClient"] = None,
+                 auto_connect: bool = True, *,
+                 backend: str = "com",
+                 executor: Optional[Any] = None):
+        normalized = (backend or "com").strip().lower() or "com"
+        if executor is not None and not (
+                callable(getattr(executor, "execute", None))
+                or callable(executor)):
+            raise TypeError(
+                "executor должен предоставлять execute(command) "
+                "или быть вызываемым")
         self._client = client
         self._auto_connect = auto_connect
-        self._project: Optional[Project] = None
+        self._backend = normalized
+        self._executor = executor
+        self._project: Optional["Project"] = None
         # Реестр созданных блоков по имени: {alias: (block, page)}
         self._blocks: Dict[str, Any] = {}
         # Список созданных линий
@@ -61,14 +166,23 @@ class SimInTechAgent:
     # ─── Инфраструктура ─────────────────────────────────────────────
 
     @property
-    def client(self) -> COMClient:
-        """COM-клиент (автоподключение при первом обращении)."""
+    def backend(self) -> str:
+        """Явный выбранный backend агента."""
+        return self._backend
+
+    @property
+    def client(self) -> "COMClient":
+        """COM-клиент (автоподключение только при backend='com')."""
         if self._client is None or not self._client.connected:
+            if self._backend != "com":
+                raise RuntimeError(
+                    f"Исполнитель '{self._backend}' не использует COM. "
+                    "Передайте явный client или backend='com'.")
             if not self._auto_connect:
                 raise RuntimeError(
                     "COM-клиент не подключён. Выполните connect() сначала."
                 )
-            self._client = COMClient(silent_mode=True).connect()
+            self._client = _load_com_client()(silent_mode=True).connect()
         return self._client
 
     def execute(self, command: str) -> CommandResult:
@@ -77,25 +191,16 @@ class SimInTechAgent:
         if not command:
             return CommandResult(False, "Пустая команда")
 
-        handlers = [
-            (r"^(?:create|new)\s+project\s+(.+)$", self._cmd_new_project),
-            (r"^open\s+project\s+(.+)$", self._cmd_open_project),
-            (r"^close\s+project$", self._cmd_close_project),
-            (r"^save\s+project\s+(\S+\.xprt)$", self._cmd_save_project),
-            (r"^add\s+block\s+\"([^\"]+)\"(?:\s+as\s+(\w+))?"
-             r"(?:\s+at\s+\((-?[\d.]+)\s*,\s*(-?[\d.]+)\))?"
-             r"(?:\s+with\s+(.+))?$", self._cmd_add_block),
-            (r"^connect\s+([\w.]+)\s+to\s+([\w.]+)$", self._cmd_connect),
-            (r"^run(?:\s+for\s+([\d.]+)\s+seconds?)?$", self._cmd_run),
-            (r"^step(?:\s+(\d+))?$", self._cmd_step),
-            (r"^stop$", self._cmd_stop),
-            (r"^get\s+signal\s+\"([^\"]+)\"$", self._cmd_get_signal),
-            (r"^set\s+signal\s+\"([^\"]+)\"\s+to\s+(-?[\d.]+)$",
-             self._cmd_set_signal),
-            (r"^(?:list|show)\s+blocks$", self._cmd_list_blocks),
-            (r"^(?:list|show)\s+signals$", self._cmd_list_signals),
-            (r"^help$", self._cmd_help),
-        ]
+        if self._executor is not None:
+            local = self._match_local(command)
+            if local is not None:
+                return local()
+            return self._execute_external(command)
+
+        handlers = [(pattern, getattr(self, method))
+                    for method, pattern in _LOCAL_COMMAND_PATTERNS]
+        handlers.extend((pattern, getattr(self, method))
+                        for method, pattern in _COM_COMMAND_PATTERNS)
 
         for pattern, handler in handlers:
             m = re.match(pattern, command, re.IGNORECASE)
@@ -109,9 +214,35 @@ class SimInTechAgent:
             f"Не распознана команда: '{command}'. Наберите 'help'.",
         )
 
+    def _match_local(self, command: str):
+        """Найти локальный обработчик, не требующий COM-клиента."""
+        for method, pattern in _LOCAL_COMMAND_PATTERNS:
+            m = re.match(pattern, command, re.IGNORECASE)
+            if m:
+                handler = getattr(self, method)
+                return lambda: handler(*m.groups())
+        return None
+
+    def _execute_external(self, command: str) -> CommandResult:
+        """Передать нелокальную команду явному исполнителю."""
+        executor = self._executor
+        try:
+            if callable(getattr(executor, "execute", None)):
+                result = executor.execute(command)
+            else:
+                result = executor(command)
+        except Exception as exc:
+            return CommandResult(False, f"{type(exc).__name__}: {exc}")
+        if isinstance(result, CommandResult):
+            return result
+        return CommandResult(
+            False,
+            f"Исполнитель вернул {type(result).__name__}, а не CommandResult",
+        )
+
     # ─── Команды ────────────────────────────────────────────────────
 
-    def _replace_project(self, project: Project) -> Optional[str]:
+    def _replace_project(self, project: "Project") -> Optional[str]:
         """Сделать `project` текущим, закрыв предыдущий.
 
         Без закрытия проекты копятся внутри `mmain.exe` — у каждого свой
@@ -137,7 +268,7 @@ class SimInTechAgent:
         # настроек расчёта, поэтому расчёт в нём не идёт — модельное время
         # стоит, хотя вызовы сообщают об успехе. Шаблон из поставки даёт
         # проект с расчётным слоем «Автоматика».
-        project = Project.from_template(self.client)
+        project = _load_project_class().from_template(self.client)
         note = self._replace_project(project)
         message = f"Проект '{name}' создан (id={project.id})"
         if note:
@@ -145,7 +276,7 @@ class SimInTechAgent:
         return CommandResult(True, message)
 
     def _cmd_open_project(self, path: str) -> CommandResult:
-        project = Project.open(self.client, path.strip().strip('"'))
+        project = _load_project_class().open(self.client, path.strip().strip('"'))
         note = self._replace_project(project)
         message = f"Проект открыт (id={project.id})"
         if note:

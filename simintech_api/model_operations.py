@@ -11,11 +11,27 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 #: Код типа объекта «Субмодель» в `createprimitiv` (`otSubModel`).
 SUBMODEL_OBJECT_CODE = 102
 
 #: Точки пустой субмодели — те же, что в демонстрационном примере вендора.
 EMPTY_SUBMODEL_POINTS = "[(0, 0), (-16, 0), (0, -16), (0, 16)]"
+
+
+def _context_id(name: str, value: Optional[int]) -> Optional[str]:
+    """Проверить явный контекстный идентификатор и вернуть его литерал."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"{name}: ожидается целый идентификатор, получено {value!r}")
+    if value <= 0:
+        raise ValueError(
+            f"{name}: идентификатор должен быть положительным, "
+            f"получено {value!r}")
+    return str(value)
 
 
 def to_language_literal(text: str) -> str:
@@ -40,16 +56,31 @@ def to_language_literal(text: str) -> str:
     return " + ".join(chunks)
 
 
-def build_export_model_text_body(artifact_path: str) -> str:
-    """Тело выгрузки модели: `savemodeltofile` в файл-артефакт."""
-    return f'savemodeltofile(getcurrentprojectid, "{_path(artifact_path)}");'
+def build_export_model_text_body(artifact_path: str, *,
+                                 project_id: Optional[int] = None) -> str:
+    """Тело выгрузки модели: `savemodeltofile` в файл-артефакт.
+
+    Контекст проекта можно задать явно (`project_id`): тогда идентификатор
+    стоит в теле литералом. Без него сохраняется прежняя совместимая форма с
+    `getcurrentprojectid` - она рассчитана на скрипт страницы, а её
+    пригодность в глобальном макросе не проверена: функция доступна в
+    графическом контексте страницы, и переносить её в макрос по догадке
+    нельзя.
+    """
+    project = _context_id("project_id", project_id) or "getcurrentprojectid"
+    return f'savemodeltofile({project}, "{_path(artifact_path)}");'
 
 
-def build_import_model_text_body(model_text: str) -> str:
+def build_import_model_text_body(model_text: str, *,
+                                 project_id: Optional[int] = None) -> str:
     """Тело загрузки модели: объявление кортежа и `createmodel`.
 
     Форма взята из демонстрационных проектов вендора: `const model : ( … );` —
     это не строка, а запись языка, введённая в текст скрипта.
+
+    Контекст проекта задаётся явно (`project_id`) или, по совместимости,
+    берётся `getcurrentprojectid`: прежняя форма рассчитана на скрипт
+    страницы, а в глобальном макросе её пригодность не проверялась.
 
     **Текст из `savemodeltofile` приходит уже обёрнутым** в `( … )` — это
     выгрузка контейнера целиком. Двойная обёртка (`const model : ( ( … ) );`)
@@ -70,26 +101,43 @@ def build_import_model_text_body(model_text: str) -> str:
     «setprop + reinitlangblock») или вызовом `reinitlangblock` в
     `run_page_script`.
     """
+    project = _context_id("project_id", project_id) or "getcurrentprojectid"
     text = model_text.strip()
     model = text if text.startswith("(") and text.endswith(")") \
         else f"(\n{text}\n)"
     return (f"const model : {model};\n"
-            "createmodel(getcurrentprojectid, model);")
+            f"createmodel({project}, model);")
 
 
-def build_inject_submodel_script_body(injected_script: str,
-                                      submodel_code: int = SUBMODEL_OBJECT_CODE
-                                      ) -> str:
+def build_inject_submodel_script_body(
+        injected_script: str,
+        submodel_code: int = SUBMODEL_OBJECT_CODE,
+        *,
+        container_id: Optional[int] = None) -> str:
     """Тело инжектирования: пустая субмодель, скрипт и переинициализация.
 
     Порядок обязателен и измерен 2026-09-29: без `reinitsubmodel` присвоенный
     скрипт **не компилируется**, и снаружи это выглядит как «присвоили — и
     ничего не происходит», без сообщений.
+
+    `container_id` задаёт явный контейнер страницы третьим аргументом
+    `createprimitiv` (форма из справки языка). Без него сохраняется прежняя
+    совместимая форма без контейнера: она рассчитана на текущий графический
+    контекст скрипта страницы, а в глобальном макросе не проверена.
     """
+    container = _context_id("container_id", container_id)
+    if container is None:
+        create = (
+            f"objid = createprimitiv({submodel_code}, "
+            f"{EMPTY_SUBMODEL_POINTS});\n")
+    else:
+        create = (
+            f"objid = createprimitiv({submodel_code}, "
+            f"{EMPTY_SUBMODEL_POINTS}, {container});\n")
     return (
-        f"objid = createprimitiv({submodel_code}, {EMPTY_SUBMODEL_POINTS});\n"
-        f'setprop(objid, "script", {to_language_literal(injected_script)});\n'
-        "reinitsubmodel(objid);"
+        create
+        + f'setprop(objid, "script", {to_language_literal(injected_script)});\n'
+        + "reinitsubmodel(objid);"
     )
 
 

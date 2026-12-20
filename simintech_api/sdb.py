@@ -12,15 +12,29 @@
 """
 from __future__ import annotations
 
+import os
 import re
+import time
 
 # defusedxml, а не stdlib: обычный xml.etree разворачивает DTD-сущности, из-за
 # чего документ вида «billion laughs» съедает память, а внешние сущности дают
 # XXE. Выгрузки SimInTech DOCTYPE не содержат, поэтому строгий режим их не ломает.
 import defusedxml.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+from .headless import (
+    ExportSignalDbRequest,
+    HeadlessConfig,
+    HeadlessError,
+    HeadlessExecutor,
+    ProcessFactory,
+    PublicationStatus,
+)
+from .headless.workspace import is_within
+from .pak import load_pack
+from .exceptions import PackError
 
 
 @dataclass
@@ -49,10 +63,10 @@ class GroupInfo:
 class CategoryInfo:
     """Информация о категории сигналов.
 
-    ``template_signals`` — содержимое ``<signalstemplate>``: **прототип**
+    ``template_signals`` - содержимое ``<signalstemplate>``: **прототип**
     сигналов категории, а не её сигналы. В поставке каждый сигнал группы
-    повторяет шаблон (то же имя, то же значение): ``pumps.xml`` — 18 записей
-    шаблона и 3 группы по 18 сигналов, ``valves.xml`` — 5 и 3×5, и ни одного
+    повторяет шаблон (то же имя, то же значение): ``pumps.xml`` - 18 записей
+    шаблона и 3 группы по 18 сигналов, ``valves.xml`` - 5 и 3×5, и ни одного
     имени, которого нет в группах. Поэтому шаблон читается отдельно и **не**
     попадает в карту сигналов: иначе счёт удвоился бы (54 → 72 в ``pumps.xml``),
     а поиск находил бы записи, которых в базе нет.
@@ -67,7 +81,7 @@ def _strip_quotes(text: Optional[str]) -> str:
     """Убрать кавычки по краям значения из XML базы сигналов.
 
     Кавычки двух конвенций: одни выгрузки оборачивают значения в бэктики,
-    другие — в одинарные кавычки; и то и другое встречается в поставке.
+    другие - в одинарные кавычки; и то и другое встречается в поставке.
     Внутренние кавычки не трогаются. Раньше снимались только бэктики, и файл с
     одинарными кавычками не разбирался вовсе: ``int('0')`` падал.
     """
@@ -79,7 +93,7 @@ def _strip_quotes(text: Optional[str]) -> str:
 def _as_int(text: str, default: int = 0) -> int:
     """Целое из значения поля; нечисловое даёт `default`, а не исключение.
 
-    Поля ``type`` и ``mode`` — служебные: непонятное значение в них не повод
+    Поля ``type`` и ``mode`` - служебные: непонятное значение в них не повод
     ронять разбор всего файла, но и молчать о нём нельзя, поэтому вызывающий
     видит `default` и может отличить его от разобранного значения.
     """
@@ -89,19 +103,43 @@ def _as_int(text: str, default: int = 0) -> int:
         return default
 
 
-def _field(elem, tag, default: str = "") -> str:
+def _local_tag(elem: Any) -> str:
+    tag = getattr(elem, "tag", None)
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _children_local(elem: Any, tag: str) -> list[Any]:
+    """Дочерние элементы по локальному имени без учёта пространств имён."""
+    wanted = tag.lower()
+    if elem is None:
+        return []
+    return [
+        child for child in list(elem)
+        if _local_tag(child).lower() == wanted
+    ]
+
+
+def _child_local(elem: Any, tag: str) -> Any:
+    children = _children_local(elem, tag)
+    return children[0] if children else None
+
+
+def _field(elem: Any, tag: str, default: str = "") -> str:
     """Текст дочернего элемента с удалением кавычек обеих конвенций."""
-    val = elem.findtext(tag, default)
+    child = _child_local(elem, tag)
+    val = getattr(child, "text", None) if child is not None else None
     return _strip_quotes(val) if val else default
 
 
-def _signal_from_element(elem, category: str, group: str,
+def _signal_from_element(elem: Any, category: str, group: str,
                          name: str = "") -> "SDBSignalInfo":
     """Собрать запись сигнала из элемента ``<data>``.
 
     Один разбор на оба места, где встречается ``<data>``: в ``<signals>``
     группы и в ``<signalstemplate>`` категории. Поля у них одинаковые, а
-    расхождение между двумя копиями разбора — как раз то, из-за чего шаблон
+    расхождение между двумя копиями разбора - как раз то, из-за чего шаблон
     раньше не читался вовсе.
     """
     sig_name = name or _field(elem, "name")
@@ -127,7 +165,7 @@ class SignalDatabase:
         >>> signals = db.find_signal("M*")
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.categories: list[CategoryInfo] = []
         self._signal_map: dict[str, SDBSignalInfo] = {}  # full_name -> SDBSignalInfo
         self._loaded: bool = False
@@ -145,32 +183,32 @@ class SignalDatabase:
         tree = ET.parse(str(xml_path))
         root = tree.getroot()
 
-        database = root.find("database")
+        database = _child_local(root, "database")
         if database is None:
             database = root
 
-        for cat_elem in database.findall("category"):
+        for cat_elem in _children_local(database, "category"):
             cat_name = _field(cat_elem, "name")
             cat_template = _field(cat_elem, "nametemplate")
 
             cat = CategoryInfo(name=cat_name, template=cat_template)
 
-            # <signalstemplate> — прототип сигналов категории (см. CategoryInfo),
+            # <signalstemplate> - прототип сигналов категории (см. CategoryInfo),
             # поэтому он читается, но в _signal_map не попадает.
-            tmpl_elem = cat_elem.find("signalstemplate")
+            tmpl_elem = _child_local(cat_elem, "signalstemplate")
             if tmpl_elem is not None:
                 cat.template_signals = [
                     _signal_from_element(elem, cat_name, "", "")
-                    for elem in tmpl_elem.findall("data")
+                    for elem in _children_local(tmpl_elem, "data")
                 ]
 
-            for group_elem in cat_elem.findall("group"):
+            for group_elem in _children_local(cat_elem, "group"):
                 group_name = _field(group_elem, "name")
                 group = GroupInfo(name=group_name, category=cat_name)
 
-                signals_elem = group_elem.find("signals")
+                signals_elem = _child_local(group_elem, "signals")
                 if signals_elem is not None:
-                    for signal_elem in signals_elem.findall("data"):
+                    for signal_elem in _children_local(signals_elem, "data"):
                         sig_name = _field(signal_elem, "name")
                         sig = _signal_from_element(
                             signal_elem, cat_name, group_name, sig_name)
@@ -184,7 +222,7 @@ class SignalDatabase:
         db._loaded = True
         return db
 
-    def list_categories(self) -> list[dict]:
+    def list_categories(self) -> list[dict[str, Any]]:
         """Список всех категорий."""
         return [
             {
@@ -197,12 +235,12 @@ class SignalDatabase:
             for c in self.categories
         ]
 
-    def category_template(self, category: str) -> list[dict]:
+    def category_template(self, category: str) -> list[dict[str, Any]]:
         """Прототип сигналов категории (``<signalstemplate>``), не её сигналы.
 
         Возвращает схему, по которой в редакторе набираются сигналы группы;
         в базе таких сигналов может и не быть, поэтому их нет ни в
-        ``list_signals``, ни в ``find_signal``. Пустой список — у категории
+        ``list_signals``, ни в ``find_signal``. Пустой список - у категории
         шаблона нет (это обычное состояние, а не ошибка).
         """
         for cat in self.categories:
@@ -219,8 +257,8 @@ class SignalDatabase:
                 ]
         return []
 
-    def list_groups(self, category: Optional[str] = None) -> list[dict]:
-        """Список групп. Опционально — фильтр по категории."""
+    def list_groups(self, category: Optional[str] = None) -> list[dict[str, Any]]:
+        """Список групп. Опционально - фильтр по категории."""
         result = []
         for cat in self.categories:
             if category and cat.name != category:
@@ -237,7 +275,7 @@ class SignalDatabase:
         self,
         category: Optional[str] = None,
         group: Optional[str] = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         """Список сигналов с опциональной фильтрацией."""
         result = []
         for cat in self.categories:
@@ -258,7 +296,7 @@ class SignalDatabase:
                     })
         return result
 
-    def find_signal(self, pattern: str) -> list[dict]:
+    def find_signal(self, pattern: str) -> list[dict[str, Any]]:
         """Поиск сигналов по имени/полному имени (поддерживает *).
 
         Безопасен к ReDoS: * конвертируется в [^.]*, а не в .*.
@@ -291,7 +329,7 @@ class SignalDatabase:
                 })
         return result
 
-    def get_signal_info(self, full_name: str) -> Optional[dict]:
+    def get_signal_info(self, full_name: str) -> Optional[dict[str, Any]]:
         """Получить детальную информацию о сигнале по полному имени."""
         sig = self._signal_map.get(full_name)
         if sig is None:
@@ -315,7 +353,7 @@ class SignalDatabase:
             "fconstant": sig.fconstant,
         }
 
-    def get_signals_by_type(self, data_type: int) -> list[dict]:
+    def get_signals_by_type(self, data_type: int) -> list[dict[str, Any]]:
         """Получить все сигналы определённого типа."""
         result = []
         for sig in self._signal_map.values():
@@ -331,7 +369,7 @@ class SignalDatabase:
                 })
         return result
 
-    def get_statistics(self) -> dict:
+    def get_statistics(self) -> dict[str, Any]:
         """Статистика по БД."""
         categories = len(self.categories)
         groups = sum(len(c.groups) for c in self.categories)
@@ -357,44 +395,261 @@ class SignalDatabase:
 def _escape_macro_str(s: str) -> str:
     """Экранировать строку для вставки в макрос SimInTech.
 
-    В макроязыке строки в двойных кавычках, кавычка внутри —
+    В макроязыке строки в двойных кавычках, кавычка внутри -
     удваивается (как в Pascal).
     """
     return s.replace('"', '""')
+
+
+def _select_pack_member(project_file: str) -> int:
+    """Выбрать валидного участника пакета и вернуть его индекс в пакете.
+
+    Приоритет у активного участника с существующим проектным файлом; если
+    активных нет - первый валидный. Пакет без валидного участника даёт отказ
+    до запуска, а не передачу заведомо невалидного идентификатора в макрос.
+    """
+    try:
+        pack = load_pack(Path(project_file))
+    except (PackError, OSError) as exc:
+        raise RuntimeError(
+            f"Ошибка экспорта БД: пакет не разобран: {exc}") from exc
+    if not pack.projects:
+        raise RuntimeError(
+            "Ошибка экспорта БД: в пакете нет проектов-участников")
+    valid: list[tuple[int, object, Path]] = []
+    for position, member in enumerate(pack.projects):
+        resolved = pack.resolve(member)
+        if resolved is None:
+            continue
+        if not resolved.is_file():
+            continue
+        if resolved.suffix.lower() not in (".prt", ".xprt"):
+            continue
+        valid.append((position, member, resolved))
+    if not valid:
+        raise RuntimeError(
+            "Ошибка экспорта БД: в пакете нет валидного участника "
+            "(проект отсутствует, путь вне каталога или не проектный файл)")
+    active = [
+        item for item in valid
+        if getattr(item[1], "active", None) is True
+    ]
+    chosen = (active or valid)[0]
+    return chosen[0]
+
+
+def _find_child_local(elem: Any, name: str) -> Any:
+    """Найти дочерний элемент по локальному имени (без учёта пространств имён)."""
+    wanted = name.lower()
+    for child in list(elem):
+        tag = getattr(child, "tag", None)
+        if isinstance(tag, str) and tag.rsplit("}", 1)[-1].lower() == wanted:
+            return child
+    return None
+
+
+def _validate_sdb_artifact(path: Path) -> SignalDatabase:
+    """Разобрать XML как базу сигналов и проверить её структуру.
+
+    `SignalDatabase.from_xml` принимает любой хорошо сформированный XML
+    (например, `<foo/>`) и выставляет `is_loaded=True`. Здесь дополнительно
+    требуется корень `Header`/`root`/`database`, элемент `database` и хотя бы
+    одна `category`.
+    """
+    try:
+        tree = ET.parse(str(path))
+    except Exception as exc:                                   # noqa: BLE001
+        raise ValueError(
+            f"XML не разобран: {type(exc).__name__}: {exc}") from exc
+    root = tree.getroot()
+    root_tag = (
+        str(root.tag).rsplit("}", 1)[-1].lower()
+        if isinstance(root.tag, str) else "")
+    if root_tag == "database":
+        database = root
+    elif root_tag in ("header", "root"):
+        database = _find_child_local(root, "database")
+        if database is None:
+            raise ValueError(
+                "неожиданный XML базы сигналов: нет элемента database")
+    else:
+        raise ValueError(
+            f"неожиданный корень XML базы сигналов: "
+            f"{root_tag or root.tag!r}")
+    categories = [
+        child for child in list(database)
+        if isinstance(getattr(child, "tag", None), str)
+        and child.tag.rsplit("}", 1)[-1].lower() == "category"
+    ]
+    if not categories:
+        raise ValueError(
+            "неожиданный XML базы сигналов: в database нет категорий")
+    try:
+        database_obj = SignalDatabase.from_xml(path)
+    except Exception as exc:                                   # noqa: BLE001
+        raise ValueError(
+            f"XML не разобран: {type(exc).__name__}: {exc}") from exc
+    if not database_obj.is_loaded:
+        raise ValueError("XML не загружен в модель БД")
+    if len(database_obj.categories) != len(categories):
+        raise ValueError(
+            "XML базы сигналов: категории потеряны при разборе "
+            f"({len(categories)} в XML, {len(database_obj.categories)} "
+            "загружено)")
+    for source_cat, parsed_cat in zip(categories, database_obj.categories):
+        source_groups = _children_local(source_cat, "group")
+        if len(source_groups) != len(parsed_cat.groups):
+            raise ValueError(
+                "XML базы сигналов: группы потеряны при разборе категории "
+                f"{parsed_cat.name!r}")
+        for source_group, parsed_group in zip(
+                source_groups, parsed_cat.groups):
+            signals_elem = _child_local(source_group, "signals")
+            expected_signals = len(
+                _children_local(signals_elem, "data")
+            ) if signals_elem is not None else 0
+            if expected_signals != len(parsed_group.signals):
+                raise ValueError(
+                    "XML базы сигналов: сигналы потеряны при разборе группы "
+                    f"{parsed_group.name!r}")
+    return database_obj
+
+
+def _remove_just_published(path: Path) -> str:
+    """Удалить только что опубликованный неподтверждённый файл."""
+    try:
+        path.unlink()
+        return ""
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
 
 
 def export_db_via_macro(
     project_file: str,
     output_path: str,
     mmain_path: Optional[str] = None,
+    *,
+    config: Optional[HeadlessConfig] = None,
+    process_factory: Optional[ProcessFactory] = None,
 ) -> str:
-    """Экспортировать БД сигналов в XML через макрос SimInTech.
+    """Экспортировать БД сигналов в XML через типизированный макрос headless.
+
+    Экспорт выполняется на изолированной рабочей копии проекта или пакета
+    (`HeadlessExecutor`): исходник не открывается напрямую. Для `.prt`/`.xprt`
+    макрос открывает и инициализирует проект, для `.pak` - открывает пакет,
+    инициализирует его и выбирает валидного участника по индексу; закрытие
+    пакета выполняется только при ненулевом идентификаторе.
+
+    Артефакт проверяется: существует, непуст, свежий (записан после начала
+    операции), имеет структуру базы сигналов (корень Header/root или
+    database, элемент database и хотя бы одна category) и разбирается
+    `SignalDatabase.from_xml`. Если проверка не прошла, только что
+    опубликованный файл удаляется; путь к неподтверждённому файлу не
+    возвращается.
+
+    Целевой файл должен лежать **вне каталога исходного проекта**: headless-
+    публикация запрещает запись в исходное дерево, поэтому
+    `export_db_via_macro("projects/model.prt", "projects/signals.xml")`
+    отклоняется ошибкой до запуска.
 
     Args:
-        project_file: Путь к проекту (.prt) или пакету (.pak)
-        output_path: Путь для сохранения XML
+        project_file: Путь к проекту (.prt/.xprt) или пакету (.pak)
+        output_path: Путь для сохранения XML (целевой файл не должен
+            существовать и не должен находиться в каталоге исходного
+            проекта)
         mmain_path: Путь к mmain.exe (опционально)
+        config: headless-конфигурация (тестовый шов)
+        process_factory: фабрика процессов (тестовый шов)
 
     Returns:
-        Путь к созданному XML-файлу
+        Путь к проверенному XML-файлу
     """
-    # CLIAdapter живёт в `cli_runner`: модуля `cli_adapter` в пакете нет, и
-    # импорт из него не давал импортировать эту функцию вообще.
-    from .cli_runner import CLIAdapter
-
-    cli = CLIAdapter(mmain_path=mmain_path)
-
-    macro = (
-        f"initialization\n"
-        f'    prjid = openproject("{_escape_macro_str(project_file)}", 0);\n'
-        f'    initproject(prjid, 0);\n'
-        f'    dbexporttoxml(prjid, "{_escape_macro_str(output_path)}");\n'
-        f"    closeapp;\n"
-        f"end;\n"
-    )
-
-    result = cli.run_macro(macro)
-    if not result.success:
-        raise RuntimeError(f"Ошибка экспорта БД: {result.message}")
-
+    project_path = Path(project_file)
+    if not project_path.is_file():
+        raise RuntimeError(
+            f"Ошибка экспорта БД: проект не найден: "
+            f"{project_path.name}")
+    suffix = project_path.suffix.lower()
+    if suffix not in (".prt", ".xprt", ".pak"):
+        shown = suffix or "без расширения"
+        raise RuntimeError(
+            f"Ошибка экспорта БД: формат не поддержан: {shown}")
+    target = Path(output_path)
+    source_abs = os.path.abspath(str(project_path))
+    target_abs = os.path.abspath(str(target))
+    if is_within(target_abs, os.path.dirname(source_abs)):
+        raise RuntimeError(
+            "Ошибка экспорта БД: целевой файл находится внутри каталога "
+            "исходного проекта; запись в исходное дерево запрещена, "
+            "укажите путь вне каталога проекта")
+    if target.exists():
+        raise RuntimeError(
+            "Ошибка экспорта БД: целевой файл уже существует, "
+            "перезапись не запрошена")
+    pack_member_index: Optional[int] = None
+    if suffix == ".pak":
+        pack_member_index = _select_pack_member(str(project_path))
+    if config is None:
+        headless_config = HeadlessConfig(
+            mmain_path=mmain_path,
+            process_factory=process_factory,
+            owner_kind="cli",
+        )
+    else:
+        headless_config = replace(
+            config,
+            mmain_path=(
+                mmain_path if mmain_path is not None
+                else config.mmain_path),
+            process_factory=(
+                process_factory if process_factory is not None
+                else config.process_factory),
+        )
+    executor = HeadlessExecutor(headless_config)
+    before_ns = time.time_ns()
+    try:
+        result = executor.run(ExportSignalDbRequest(
+            source_path=os.path.abspath(str(project_path)),
+            output_path=str(target),
+            pack_member_index=pack_member_index,
+            publish=True,
+            overwrite=False,
+        ))
+    except (HeadlessError, OSError) as exc:
+        raise RuntimeError(f"Ошибка экспорта БД: {exc}") from exc
+    if not result.verified or (
+            result.publication_status is not PublicationStatus.PUBLISHED):
+        detail = result.error or "; ".join(result.warnings) or (
+            result.process_status.value)
+        raise RuntimeError(f"Ошибка экспорта БД: {detail}")
+    try:
+        try:
+            stat = target.stat()
+        except OSError as exc:
+            raise RuntimeError(
+                f"Ошибка экспорта БД: артефакт не найден: "
+                f"{type(exc).__name__}") from exc
+        if not target.is_file() or stat.st_size <= 0:
+            raise RuntimeError(
+                "Ошибка экспорта БД: артефакт отсутствует или пуст")
+        if stat.st_mtime_ns < before_ns:
+            raise RuntimeError(
+                "Ошибка экспорта БД: артефакт устаревший "
+                "(записан до запуска)")
+        try:
+            _validate_sdb_artifact(target)
+        except Exception as exc:                               # noqa: BLE001
+            raise RuntimeError(f"Ошибка экспорта БД: {exc}") from exc
+    except Exception as exc:
+        cleanup_error = _remove_just_published(target)
+        message = str(exc)
+        if cleanup_error:
+            message += (
+                "; не удалось удалить неподтверждённый файл: "
+                f"{cleanup_error}")
+        if message == str(exc):
+            raise
+        raise RuntimeError(message) from exc
     return output_path

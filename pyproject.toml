@@ -14,13 +14,15 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "producedbysavant" }]
 dependencies = [
-    # comtypes — только Windows: COM API SimInTech там и работает
-    "comtypes>=1.1.0; sys_platform == 'win32'",
     # разбор XML-выгрузок SimInTech: защита от XXE и разворачивания сущностей
     "defusedxml>=0.7",
 ]
 
 [project.optional-dependencies]
+# COM-слой необязателен: локальные операции, справка и разбор .xprt работают
+# без comtypes. COM API SimInTech есть только на Windows, поэтому маркер
+# остаётся и в extra `com` (установка на Linux не тянет пакет).
+com = ["comtypes>=1.1.0; sys_platform == 'win32'"]
 # flake8 и mypy здесь, а не только в CI: CONTRIBUTING обещает прогон по
 # командам ниже, и на чистом окружении он падал с `flake8: command not found` —
 # extras `test` ставил один pytest, а линтер и типы CI доустанавливал сам.
@@ -47,13 +49,14 @@ testpaths = ["tests"]
 # стенные часы (`< 2.0s`) и на первом же прогоне в CI дали бы флак. Теперь
 # обычный прогон — только модульные тесты; остальное запускается явно:
 # `pytest -m integration`, `pytest -m performance` или `pytest -m distribution`.
-addopts = "-m 'not performance and not integration and not distribution'"
+addopts = "-m 'not performance and not integration and not distribution and not cli'"
 markers = [
     "integration: тесты, требующие реального COM-сервера SimInTech на Windows",
     "performance: бенчмарки производительности placer/router (меряют стенные часы)",
     # Долгие проверки по установленной поставке: обход дерева Demo по 9p
     # медленный, а самого SimInTech64 на CI нет.
     "distribution: сплошные проверки по поставке SimInTech (нужен SimInTech64)",
+    "cli: интеграционные тесты командной строки (mmain.exe) без COM-фикстур",
 ]
 
 [tool.mypy]
@@ -73,6 +76,7 @@ files = [
     "simintech_api/csl_library.py",
     "simintech_api/dbconf.py",
     "simintech_api/exceptions.py",
+    "simintech_api/headless",
     "simintech_api/language.py",
     "simintech_api/layout/grid.py",
     "simintech_api/layout/placer.py",

@@ -1490,13 +1490,65 @@ def test_locked_result_file_is_named_as_abort_not_raw_permission(
     """
     env, bridge = _bridge(writes_result=True)
 
-    def locked_read(*args, **kwargs):
-        raise PermissionError(13, "Permission denied")
+    original_open = Path.open
 
-    monkeypatch.setattr(Path, "read_text", locked_read)
+    def locked_read(path, *args, **kwargs):
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if path.name == "r.txt" and "r" in mode:
+            raise PermissionError(13, "Permission denied")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", locked_read)
 
     with pytest.raises(ScriptBridgeError) as excinfo:
         bridge.run_page_script("x();", tmp_path / "r.txt")
 
     assert "заперт" in str(excinfo.value)
     assert "обрыв" in str(excinfo.value)
+
+
+def test_script_bridge_does_not_create_com_client():
+    """Мост работает только с переданным клиентом и не тянет COM сам."""
+    import ast
+
+    path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "simintech_api", "core",
+        "script_bridge.py")
+    with open(path, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "comtypes"
+                assert not alias.name.startswith("comtypes.")
+                assert alias.name != "comtypes.client"
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            assert module != "comtypes"
+            assert not module.startswith("comtypes.")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                assert func.id not in ("COMClient", "CreateObject")
+            elif isinstance(func, ast.Attribute):
+                assert func.attr not in ("COMClient", "CreateObject")
+
+
+def test_script_bridge_keeps_passed_client_reference():
+    env = FakeEnv()
+    bridge = ScriptBridge(env, project_id=42, time_growth_timeout_s=0.2)
+
+    assert bridge._client is env
+
+
+def test_run_probe_result_read_is_bounded_and_restores(tmp_path, monkeypatch):
+    """Слишком большой файл результата - отказ, а не усечённый успех."""
+    monkeypatch.setattr(ScriptBridge, "MAX_RESULT_BYTES", 8)
+    env, bridge = _bridge()
+
+    with pytest.raises(ScriptBridgeError) as exc:
+        bridge.run_probe('writelnutf8(fid, "x");', tmp_path / "out.txt")
+
+    assert "предел" in str(exc.value)
+    assert env.state == 0
+    assert env.scripts[0] == "seterrorflag(0);"

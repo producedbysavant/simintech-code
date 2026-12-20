@@ -1,14 +1,24 @@
 """Общие фикстуры pytest.
 
-Integration-тесты (маркер integration) требуют Windows с зарегистрированным
-COM-сервером SimInTech (mmain.exe /regserver). В другом окружении они
-пропускаются.
+Граница COM в тестах разделена явно:
 
-Очистка процессов: session-фикстура запоминает PID'ы mmain.exe ДО прогона
-и завершает ТОЛЬКО появившиеся после (процессы, порождённые тестами).
-Предсуществующие процессы SimInTech (запущенные пользователем) НЕ трогаются.
+* COM-интеграция (маркер ``integration``, фикстуры ``simintech_available``,
+  ``client``): требует Windows с зарегистрированным COM-сервером SimInTech
+  (``mmain.exe /regserver``). В другом окружении тесты пропускаются. Клиент
+  создаётся и проверяет подтверждённое владение (``SessionOwnership.OWNED``),
+  а завершается только управляемым ``shutdown()`` этого OWNED PID.
+* CLI/headless-интеграция (маркер ``cli``, фикстура
+  ``simintech_cli_available``): работает через командную строку без COM и
+  никогда не должна запрашивать ``simintech_available``/``client``. Эти
+  фикстуры не создают ``COMClient`` и не подключают COM.
 
-Чтобы принудительно запустить тесты даже если авто-детект не сработал:
+Автоматической очистки процессов mmain.exe здесь нет намеренно. Снимок PID
+до старта прогона и разность ``after - before`` небезопасны: чужой экземпляр
+может появиться уже после старта прогона и получить сигнал. Ни один тест не
+завершает процессы по имени, по разности PID или по чужому/неподтверждённому
+PID. Предсуществующие и чужие процессы не трогаются никогда.
+
+Явный запуск Windows-интеграции даже без авто-детекта:
     pytest tests/integration -m integration --run-simintech
 """
 
@@ -17,9 +27,9 @@ import sys
 
 import pytest
 
-# `scripts/` — инструменты репозитория (DLP-гейт публичных данных, генератор
+# `scripts/`: инструменты репозитория (DLP-гейт публичных данных, генератор
 # каталога). Тесты проверяют их наравне с пакетом, а в PYTHONPATH их никто не
-# кладёт, поэтому путь добавляется здесь — до сбора тест-модулей.
+# кладёт, поэтому путь добавляется здесь, до сбора тест-модулей.
 sys.path.insert(
     0,
     os.path.join(
@@ -45,6 +55,10 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
+        "cli: интеграционные тесты командной строки (mmain.exe) без COM-фикстур",
+    )
+    config.addinivalue_line(
+        "markers",
         "performance: бенчмарки производительности placer/router",
     )
     # Сплошные проверки по файлам поставки SimInTech: медленные (обход
@@ -61,209 +75,161 @@ def pytest_configure(config):
 
 @pytest.fixture(scope="session")
 def simintech_available(pytestconfig) -> bool:
-    """True, если COM-сервер SimInTech доступен."""
+    """True, если COM-сервер SimInTech доступен (только COM-маршрут).
+
+    К уже запущенным процессам авто-детект не подключается: подключение к
+    чужому GUI подменило бы «текущую страницу». Пробный клиент создаётся
+    только на пустом стенде и завершается управляемым ``shutdown()`` лишь
+    при подтверждённом владении; неподтверждённый процесс не убивается.
+    """
     if pytestconfig.getoption("--run-simintech"):
         return True
     if sys.platform != "win32":
         print("\n[simintech] COM недоступен: платформа != Windows. "
               "Запустите integration-тесты на Windows.", file=sys.stderr)
         return False
+    from simintech_api.utils.processes import get_mmain_pids
+
+    existing = set(get_mmain_pids())
+    if existing:
+        print(f"\n[simintech] COM-авто-детект не подключается к уже "
+              f"запущенным mmain.exe (PID {sorted(existing)}). Закройте "
+              f"SimInTech или запустите с --run-simintech для явной проверки "
+              f"владения.", file=sys.stderr)
+        return False
     try:
-        from simintech_api import COMClient
+        from simintech_api import COMClient, SessionOwnership
         client = COMClient(silent_mode=True)
         client.connect()
-        client.shutdown()
-        return True
+        if client.ownership is SessionOwnership.OWNED:
+            client.shutdown()
+            return True
+        client.disconnect()
+        return False
     except Exception as exc:
         print(f"\n[simintech] COM недоступен: {exc}", file=sys.stderr)
         return False
 
 
-#: Сколько ждать ухода процессов, порождённых этим прогоном, прежде чем
-#: снять их самим: соседний тест завершает свой процесс не мгновенно.
-_OUR_PROCESSES_GRACE_S = 15.0
+@pytest.fixture(scope="session")
+def simintech_cli_available() -> bool:
+    """True, если CLI-маршрут (mmain.exe) доступен на Windows без COM.
 
-
-def _foreign_skip_reason(pids) -> str:
-    """Почему при чужом процессе работа не начинается (текст скипа)."""
-    return (f"на машине уже запущен SimInTech (PID {sorted(pids)}): клиент "
-            "подключился бы к чужому экземпляру, и «текущая страница» была бы "
-            "не нашей. Закройте SimInTech — или запустите с "
-            "SIMINTECH_KILL_ALL_MMAIN=1, чтобы убрать остатки перед прогоном.")
+    Фикстура только ищет исполняемый файл и ничего не запускает, не создаёт
+    COM-клиента и не подключает COM. Для CLI/headless-тестов (маркер ``cli``).
+    """
+    if sys.platform != "win32":
+        print("\n[simintech] CLI-интеграция недоступна: платформа != Windows.",
+              file=sys.stderr)
+        return False
+    try:
+        from simintech_api.cli_runner import CLIAdapter
+        CLIAdapter()
+        return True
+    except Exception as exc:
+        print(f"\n[simintech] CLI-интеграция недоступна: {exc}",
+              file=sys.stderr)
+        return False
 
 
 @pytest.fixture(scope="session")
 def mmain_baseline_pids():
-    """Снимок mmain.exe на старте прогона — граница «чужой/свой».
+    """Пассивный снимок PID mmain.exe на старте прогона (только диагностика).
 
-    «Свои» — появившиеся после снимка: их породил этот прогон (тесты), и
-    распоряжаться ими можно. Жившие до старта — чужие: подключение к ним
-    подменило бы «текущую страницу» и числа, поэтому их не трогают никогда.
+    Никакого завершения процессов по этому снимку нет: использование разности
+    PID опасно, потому что чужой экземпляр может появиться уже после старта
+    прогона. Снимок годится только для диагностического отказа (например,
+    «клиент назвал своим PID, живший до прогона»), а не для завершения
+    процессов.
     """
+    if sys.platform != "win32":
+        return set()
     from simintech_api.utils.processes import get_mmain_pids
     return set(get_mmain_pids())
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _cleanup_mmain_processes(mmain_baseline_pids):
-    """Завершить процессы mmain.exe, появившиеся в ходе тестов.
+class _UnownedSessionError(RuntimeError):
+    """COMClient не подтвердил владение процессом своей сессии."""
 
-    Собирает PID'ы ДО прогона; после — убивает ТОЛЬКО разность
-    (появившиеся). Предсуществующие процессы SimInTech не трогаются.
+    def __init__(self, pid, ownership: str):
+        self.pid = pid
+        self.ownership = ownership
+        super().__init__(
+            f"COMClient не подтвердил владение PID {pid}: "
+            f"ownership={ownership}. Процесс не завершается.")
 
-    Отключение очистки (если нужно сохранить процессы): переменная
-    окружения SIMINTECH_KEEP_MMAIN=1.
 
-    Полная очистка ВСЕХ процессов mmain.exe (включая предсуществующие,
-    например накопленный мусор прошлых прогонов): переменная окружения
-    SIMINTECH_KILL_ALL_MMAIN=1. Осторожно: убьёт и процессы, запущенные
-    вручную.
+def _open_owned_com_client(baseline_pids=()):
+    """Подключить COMClient и убедиться в подтверждённом владении OWNED PID.
+
+    При чужом (``EXTERNAL``) или неподтверждённом (``UNKNOWN``) процессе
+    клиент только отсоединяется; процесс не получает ни kill, ни shutdown.
+    Возвращает подключённый клиент с подтверждённым ``OWNED`` именно тогда,
+    когда его можно отпустить управляемым ``shutdown()``.
     """
-    if os.environ.get("SIMINTECH_KEEP_MMAIN") == "1":
-        yield
-        return
-    if sys.platform != "win32":
-        yield
-        return
-    from simintech_api.utils.processes import get_mmain_pids, kill_pids
-    import time
+    from simintech_api import COMClient, SessionOwnership
 
-    kill_all = os.environ.get("SIMINTECH_KILL_ALL_MMAIN") == "1"
-    # Та же граница «чужой/свой», что у фикстуры `client`: снимок старта
-    # прогона (issue #17) — одна граница у уборки и у владения.
-    before = set(mmain_baseline_pids)
-    print(f"\n[simintech] mmain.exe ДО тестов: "
-          f"{sorted(before) if before else '(не обнаружены)'}", file=sys.stderr)
-    yield
-    time.sleep(1.0)  # дать процессам завершить работу
-    after = set(get_mmain_pids())
-
-    if kill_all:
-        # Полная очистка: все процессы mmain.exe
-        print(f"[simintech] SIMINTECH_KILL_ALL_MMAIN: завершаю ВСЕ: "
-              f"{sorted(after) if after else '(нет)'}", file=sys.stderr)
-        kill_pids(after)
-        time.sleep(0.5)
-        still = set(get_mmain_pids())
-        if still:
-            print(f"[simintech] ВНИМАНИЕ: не удалось завершить: "
-                  f"{sorted(still)}", file=sys.stderr)
-        return
-
-    print(f"[simintech] mmain.exe ПОСЛЕ тестов: "
-          f"{sorted(after) if after else '(не обнаружены)'}", file=sys.stderr)
-    new = after - before
-    if new:
-        print(f"[simintech] Завершаю процессы, порождённые тестами: "
-              f"{sorted(new)}", file=sys.stderr)
-        kill_pids(new)
-        time.sleep(0.5)
-        # Повторная проверка — сообщаем, если что-то осталось
-        still = set(get_mmain_pids()) - before
-        if still:
-            print(f"[simintech] ВНИМАНИЕ: не удалось завершить: "
-                  f"{sorted(still)}", file=sys.stderr)
-    else:
-        print("[simintech] Новых процессов не обнаружено — очистка не требуется.",
-              file=sys.stderr)
+    client = COMClient(silent_mode=True)
+    client.connect()
+    owned = client.get_process_id()
+    ownership = client.ownership
+    if ownership is not SessionOwnership.OWNED:
+        client.disconnect()
+        raise _UnownedSessionError(owned, ownership.value)
+    if owned in set(baseline_pids):
+        client.disconnect()
+        raise _UnownedSessionError(owned, "preexisting")
+    return client
 
 
 @pytest.fixture(scope="session")
 def client(simintech_available, mmain_baseline_pids):
     """Подключённый COMClient, который **владеет** своим процессом SimInTech.
 
-    Владение — точный PID, как в измерительной оснастке: до подключения снимается
-    список живых `mmain.exe`, после клиент называет свой (`get_process_id`), и
-    завершается **ровно он**. Чужие процессы не трогаются никогда.
+    Владение: точный PID, подтверждённый ``SessionOwnership.OWNED``: только
+    для такого PID вызывается управляемый ``shutdown()``. Чужой (``EXTERNAL``)
+    и неподтверждённый (``UNKNOWN``) процессы не завершаются никогда: фикстура
+    отсоединяется и отказывает (skip/fail) без завершения процессов.
 
-    Почему это не формальность. `disconnect()` процесс **не завершает**, а при
-    живом экземпляре клиент к нему **подключается**, своего не поднимая —
-    измерено 2026-09-23 (при двух чужих `mmain.exe` клиент своего не создал).
-    Тогда «текущая страница» принадлежит чужому проекту, числа относятся не к
-    нашей модели, а проба может застрять на модальном окне чужого расчёта: так
-    2026-09-24 живой набор и **завис** на остатках прошлых прогонов, оставив
-    семь процессов. Поэтому тест не «подключается как получится», а при чужом
-    экземпляре отказывается работать с внятным текстом — вместо того чтобы
-    выдать чужие числа за свои.
+    Новые PID по разности снимков не убиваются: чужой ``mmain.exe`` мог
+    появиться уже после старта прогона. Снимок ``mmain_baseline_pids`` здесь
+    только пассивная диагностика владения.
 
-    Скоуп сессионный: один процесс на прогон, а не по одному на тест. Иначе
-    процессы копятся все время прогона и завершаются только в конце — именно это
-    и выглядело как «тесты не убирают за собой».
-
-    Остатки прошлых прогонов убирает владелец: `SIMINTECH_KILL_ALL_MMAIN=1`
-    (переменная документирована в `_cleanup_mmain_processes`).
-
-    «Свой/чужой» — по снимку `mmain_baseline_pids` (issue #17): появившийся
-    после старта прогона процесс — свой (сосед ещё завершает свой `shutdown`),
-    его ждут до `_OUR_PROCESSES_GRACE_S` и, если не ушёл, снимают сами;
-    живший до старта — чужой, при нём `skip`, как и раньше.
+    Скоуп сессионный: один процесс на прогон, а не по одному на тест.
     """
     if not simintech_available:
         pytest.skip("COM SimInTech недоступен (нужна Windows + mmain.exe /regserver)")
     import time
 
-    from simintech_api import COMClient
-    from simintech_api.utils.processes import get_mmain_pids, kill_pids
+    from simintech_api.utils.processes import get_mmain_pids
 
-    if os.environ.get("SIMINTECH_KILL_ALL_MMAIN") == "1":
-        all_now = set(get_mmain_pids())
-        if all_now:
-            kill_pids(all_now)
-            time.sleep(0.5)
-
-    if get_mmain_pids():
-        # Отсрочка на выход «соседа»: процесс, завершаемый прямо сейчас (свой
-        # тест зовёт `shutdown()`), исчезает не мгновенно, и без этой паузы
-        # фикстура отказала бы из-за него — то есть отказ срабатывал бы на
-        # ровном месте. Проверка повторяется после паузы, а не вместо неё.
-        time.sleep(1.0)
-    deadline = time.monotonic() + _OUR_PROCESSES_GRACE_S
-    while True:
-        alive = set(get_mmain_pids())
-        foreign = alive & mmain_baseline_pids
-        if foreign:
-            pytest.skip(_foreign_skip_reason(foreign))
-        ours = alive - mmain_baseline_pids
-        if not ours:
-            break
-        if time.monotonic() >= deadline:
-            print(f"[simintech] процессы прогона не ушли за "
-                  f"{_OUR_PROCESSES_GRACE_S:.0f} с — завершаю: {sorted(ours)}",
-                  file=sys.stderr)
-            kill_pids(ours)
-            time.sleep(0.5)
-            alive = set(get_mmain_pids())
-            foreign = alive & mmain_baseline_pids
-            if foreign:
-                pytest.skip(_foreign_skip_reason(foreign))
-            still = alive - mmain_baseline_pids
-            if still:
-                pytest.fail(
-                    f"процессы этого прогона не удалось снять: {sorted(still)}")
-            break
-        time.sleep(0.2)
-
-    c = COMClient(silent_mode=True)
-    c.connect()
-    owned = c.get_process_id()
-    if owned in mmain_baseline_pids:
-        c.disconnect()
-        pytest.fail(
-            f"клиент назвал своим PID {owned}, который жил до прогона: "
-            "владение определено неверно, и завершать этот процесс нельзя")
-    if c.ownership.value != "owned":
-        c.disconnect()
-        pytest.fail(
-            f"COMClient не подтвердил владение PID {owned}: "
-            f"ownership={c.ownership.value}")
     try:
-        yield c
+        owned_client = _open_owned_com_client(mmain_baseline_pids)
+    except _UnownedSessionError as exc:
+        if exc.ownership in ("external", "preexisting"):
+            pytest.skip(
+                f"COM-экземпляр не наш (PID {exc.pid}, "
+                f"ownership={exc.ownership}): работа подменила бы чужую "
+                f"страницу, и процесс чужого клиента не завершается. "
+                f"Закройте SimInTech и повторите.")
+        pytest.fail(str(exc))
+
+    owned = owned_client.get_process_id()
+    try:
+        yield owned_client
     finally:
+        # Управляемая уборка: COMClient.shutdown() завершает только
+        # подтверждённый OWNED PID своей сессии (и мягко, и с проверкой).
         try:
-            c.shutdown()
-        except Exception:                                        # noqa: BLE001
-            pass
+            removed = owned_client.shutdown()
+        except Exception as exc:                            # noqa: BLE001
+            print(f"[simintech] shutdown своего процесса {owned}: "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        else:
+            if not removed:
+                print(f"[simintech] свой процесс {owned} завершить не "
+                      f"удалось (shutdown вернул False)", file=sys.stderr)
         time.sleep(0.5)
         if owned in set(get_mmain_pids()):
-            print(f"[simintech] свой процесс {owned} завершить не удалось",
-                  file=sys.stderr)
+            print(f"[simintech] свой процесс {owned} ещё виден после "
+                  f"shutdown; чужой PID не трогаем", file=sys.stderr)
