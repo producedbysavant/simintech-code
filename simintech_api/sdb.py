@@ -12,15 +12,28 @@
 """
 from __future__ import annotations
 
+import os
 import re
+import time
 
 # defusedxml, а не stdlib: обычный xml.etree разворачивает DTD-сущности, из-за
 # чего документ вида «billion laughs» съедает память, а внешние сущности дают
 # XXE. Выгрузки SimInTech DOCTYPE не содержат, поэтому строгий режим их не ломает.
 import defusedxml.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+from .headless import (
+    ExportSignalDbRequest,
+    HeadlessConfig,
+    HeadlessError,
+    HeadlessExecutor,
+    ProcessFactory,
+    PublicationStatus,
+)
+from .pak import load_pack
+from .exceptions import PackError
 
 
 @dataclass
@@ -49,10 +62,10 @@ class GroupInfo:
 class CategoryInfo:
     """Информация о категории сигналов.
 
-    ``template_signals`` — содержимое ``<signalstemplate>``: **прототип**
+    ``template_signals`` - содержимое ``<signalstemplate>``: **прототип**
     сигналов категории, а не её сигналы. В поставке каждый сигнал группы
-    повторяет шаблон (то же имя, то же значение): ``pumps.xml`` — 18 записей
-    шаблона и 3 группы по 18 сигналов, ``valves.xml`` — 5 и 3×5, и ни одного
+    повторяет шаблон (то же имя, то же значение): ``pumps.xml`` - 18 записей
+    шаблона и 3 группы по 18 сигналов, ``valves.xml`` - 5 и 3×5, и ни одного
     имени, которого нет в группах. Поэтому шаблон читается отдельно и **не**
     попадает в карту сигналов: иначе счёт удвоился бы (54 → 72 в ``pumps.xml``),
     а поиск находил бы записи, которых в базе нет.
@@ -67,7 +80,7 @@ def _strip_quotes(text: Optional[str]) -> str:
     """Убрать кавычки по краям значения из XML базы сигналов.
 
     Кавычки двух конвенций: одни выгрузки оборачивают значения в бэктики,
-    другие — в одинарные кавычки; и то и другое встречается в поставке.
+    другие - в одинарные кавычки; и то и другое встречается в поставке.
     Внутренние кавычки не трогаются. Раньше снимались только бэктики, и файл с
     одинарными кавычками не разбирался вовсе: ``int('0')`` падал.
     """
@@ -79,7 +92,7 @@ def _strip_quotes(text: Optional[str]) -> str:
 def _as_int(text: str, default: int = 0) -> int:
     """Целое из значения поля; нечисловое даёт `default`, а не исключение.
 
-    Поля ``type`` и ``mode`` — служебные: непонятное значение в них не повод
+    Поля ``type`` и ``mode`` - служебные: непонятное значение в них не повод
     ронять разбор всего файла, но и молчать о нём нельзя, поэтому вызывающий
     видит `default` и может отличить его от разобранного значения.
     """
@@ -89,19 +102,19 @@ def _as_int(text: str, default: int = 0) -> int:
         return default
 
 
-def _field(elem, tag, default: str = "") -> str:
+def _field(elem: Any, tag: str, default: str = "") -> str:
     """Текст дочернего элемента с удалением кавычек обеих конвенций."""
     val = elem.findtext(tag, default)
     return _strip_quotes(val) if val else default
 
 
-def _signal_from_element(elem, category: str, group: str,
+def _signal_from_element(elem: Any, category: str, group: str,
                          name: str = "") -> "SDBSignalInfo":
     """Собрать запись сигнала из элемента ``<data>``.
 
     Один разбор на оба места, где встречается ``<data>``: в ``<signals>``
     группы и в ``<signalstemplate>`` категории. Поля у них одинаковые, а
-    расхождение между двумя копиями разбора — как раз то, из-за чего шаблон
+    расхождение между двумя копиями разбора - как раз то, из-за чего шаблон
     раньше не читался вовсе.
     """
     sig_name = name or _field(elem, "name")
@@ -127,7 +140,7 @@ class SignalDatabase:
         >>> signals = db.find_signal("M*")
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.categories: list[CategoryInfo] = []
         self._signal_map: dict[str, SDBSignalInfo] = {}  # full_name -> SDBSignalInfo
         self._loaded: bool = False
@@ -155,7 +168,7 @@ class SignalDatabase:
 
             cat = CategoryInfo(name=cat_name, template=cat_template)
 
-            # <signalstemplate> — прототип сигналов категории (см. CategoryInfo),
+            # <signalstemplate> - прототип сигналов категории (см. CategoryInfo),
             # поэтому он читается, но в _signal_map не попадает.
             tmpl_elem = cat_elem.find("signalstemplate")
             if tmpl_elem is not None:
@@ -184,7 +197,7 @@ class SignalDatabase:
         db._loaded = True
         return db
 
-    def list_categories(self) -> list[dict]:
+    def list_categories(self) -> list[dict[str, Any]]:
         """Список всех категорий."""
         return [
             {
@@ -197,12 +210,12 @@ class SignalDatabase:
             for c in self.categories
         ]
 
-    def category_template(self, category: str) -> list[dict]:
+    def category_template(self, category: str) -> list[dict[str, Any]]:
         """Прототип сигналов категории (``<signalstemplate>``), не её сигналы.
 
         Возвращает схему, по которой в редакторе набираются сигналы группы;
         в базе таких сигналов может и не быть, поэтому их нет ни в
-        ``list_signals``, ни в ``find_signal``. Пустой список — у категории
+        ``list_signals``, ни в ``find_signal``. Пустой список - у категории
         шаблона нет (это обычное состояние, а не ошибка).
         """
         for cat in self.categories:
@@ -219,8 +232,8 @@ class SignalDatabase:
                 ]
         return []
 
-    def list_groups(self, category: Optional[str] = None) -> list[dict]:
-        """Список групп. Опционально — фильтр по категории."""
+    def list_groups(self, category: Optional[str] = None) -> list[dict[str, Any]]:
+        """Список групп. Опционально - фильтр по категории."""
         result = []
         for cat in self.categories:
             if category and cat.name != category:
@@ -237,7 +250,7 @@ class SignalDatabase:
         self,
         category: Optional[str] = None,
         group: Optional[str] = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         """Список сигналов с опциональной фильтрацией."""
         result = []
         for cat in self.categories:
@@ -258,7 +271,7 @@ class SignalDatabase:
                     })
         return result
 
-    def find_signal(self, pattern: str) -> list[dict]:
+    def find_signal(self, pattern: str) -> list[dict[str, Any]]:
         """Поиск сигналов по имени/полному имени (поддерживает *).
 
         Безопасен к ReDoS: * конвертируется в [^.]*, а не в .*.
@@ -291,7 +304,7 @@ class SignalDatabase:
                 })
         return result
 
-    def get_signal_info(self, full_name: str) -> Optional[dict]:
+    def get_signal_info(self, full_name: str) -> Optional[dict[str, Any]]:
         """Получить детальную информацию о сигнале по полному имени."""
         sig = self._signal_map.get(full_name)
         if sig is None:
@@ -315,7 +328,7 @@ class SignalDatabase:
             "fconstant": sig.fconstant,
         }
 
-    def get_signals_by_type(self, data_type: int) -> list[dict]:
+    def get_signals_by_type(self, data_type: int) -> list[dict[str, Any]]:
         """Получить все сигналы определённого типа."""
         result = []
         for sig in self._signal_map.values():
@@ -331,7 +344,7 @@ class SignalDatabase:
                 })
         return result
 
-    def get_statistics(self) -> dict:
+    def get_statistics(self) -> dict[str, Any]:
         """Статистика по БД."""
         categories = len(self.categories)
         groups = sum(len(c.groups) for c in self.categories)
@@ -357,44 +370,150 @@ class SignalDatabase:
 def _escape_macro_str(s: str) -> str:
     """Экранировать строку для вставки в макрос SimInTech.
 
-    В макроязыке строки в двойных кавычках, кавычка внутри —
+    В макроязыке строки в двойных кавычках, кавычка внутри -
     удваивается (как в Pascal).
     """
     return s.replace('"', '""')
+
+
+def _select_pack_member(project_file: str) -> int:
+    """Выбрать валидного участника пакета и вернуть его индекс в пакете.
+
+    Приоритет у активного участника с существующим проектным файлом; если
+    активных нет - первый валидный. Пакет без валидного участника даёт отказ
+    до запуска, а не передачу заведомо невалидного идентификатора в макрос.
+    """
+    try:
+        pack = load_pack(Path(project_file))
+    except (PackError, OSError) as exc:
+        raise RuntimeError(
+            f"Ошибка экспорта БД: пакет не разобран: {exc}") from exc
+    if not pack.projects:
+        raise RuntimeError(
+            "Ошибка экспорта БД: в пакете нет проектов-участников")
+    valid: list[tuple[int, object, Path]] = []
+    for position, member in enumerate(pack.projects):
+        resolved = pack.resolve(member)
+        if resolved is None:
+            continue
+        if not resolved.is_file():
+            continue
+        if resolved.suffix.lower() not in (".prt", ".xprt"):
+            continue
+        valid.append((position, member, resolved))
+    if not valid:
+        raise RuntimeError(
+            "Ошибка экспорта БД: в пакете нет валидного участника "
+            "(проект отсутствует, путь вне каталога или не проектный файл)")
+    active = [
+        item for item in valid
+        if getattr(item[1], "active", None) is True
+    ]
+    chosen = (active or valid)[0]
+    return chosen[0]
 
 
 def export_db_via_macro(
     project_file: str,
     output_path: str,
     mmain_path: Optional[str] = None,
+    *,
+    config: Optional[HeadlessConfig] = None,
+    process_factory: Optional[ProcessFactory] = None,
 ) -> str:
-    """Экспортировать БД сигналов в XML через макрос SimInTech.
+    """Экспортировать БД сигналов в XML через типизированный макрос headless.
+
+    Экспорт выполняется на изолированной рабочей копии проекта или пакета
+    (`HeadlessExecutor`): исходник не открывается напрямую. Для `.prt`/`.xprt`
+    макрос открывает и инициализирует проект, для `.pak` - открывает пакет,
+    инициализирует его и выбирает валидного участника по индексу; закрытие
+    пакета выполняется только при ненулевом идентификаторе.
+
+    Артефакт проверяется: существует, непуст, свежий (записан после начала
+    операции) и разбирается `SignalDatabase.from_xml`. При любой ошибке
+    выбрасывается `RuntimeError`, путь к несуществующему файлу не
+    возвращается.
 
     Args:
-        project_file: Путь к проекту (.prt) или пакету (.pak)
-        output_path: Путь для сохранения XML
+        project_file: Путь к проекту (.prt/.xprt) или пакету (.pak)
+        output_path: Путь для сохранения XML (целевой файл не должен
+            существовать: перезапись не запрашивается)
         mmain_path: Путь к mmain.exe (опционально)
+        config: headless-конфигурация (тестовый шов)
+        process_factory: фабрика процессов (тестовый шов)
 
     Returns:
-        Путь к созданному XML-файлу
+        Путь к проверенному XML-файлу
     """
-    # CLIAdapter живёт в `cli_runner`: модуля `cli_adapter` в пакете нет, и
-    # импорт из него не давал импортировать эту функцию вообще.
-    from .cli_runner import CLIAdapter
-
-    cli = CLIAdapter(mmain_path=mmain_path)
-
-    macro = (
-        f"initialization\n"
-        f'    prjid = openproject("{_escape_macro_str(project_file)}", 0);\n'
-        f'    initproject(prjid, 0);\n'
-        f'    dbexporttoxml(prjid, "{_escape_macro_str(output_path)}");\n'
-        f"    closeapp;\n"
-        f"end;\n"
-    )
-
-    result = cli.run_macro(macro)
-    if not result.success:
-        raise RuntimeError(f"Ошибка экспорта БД: {result.message}")
-
+    project_path = Path(project_file)
+    if not project_path.is_file():
+        raise RuntimeError(
+            f"Ошибка экспорта БД: проект не найден: "
+            f"{project_path.name}")
+    suffix = project_path.suffix.lower()
+    if suffix not in (".prt", ".xprt", ".pak"):
+        shown = suffix or "без расширения"
+        raise RuntimeError(
+            f"Ошибка экспорта БД: формат не поддержан: {shown}")
+    target = Path(output_path)
+    if target.exists():
+        raise RuntimeError(
+            "Ошибка экспорта БД: целевой файл уже существует, "
+            "перезапись не запрошена")
+    pack_member_index: Optional[int] = None
+    if suffix == ".pak":
+        pack_member_index = _select_pack_member(str(project_path))
+    if config is None:
+        headless_config = HeadlessConfig(
+            mmain_path=mmain_path,
+            process_factory=process_factory,
+            owner_kind="cli",
+        )
+    else:
+        headless_config = replace(
+            config,
+            mmain_path=(
+                mmain_path if mmain_path is not None
+                else config.mmain_path),
+            process_factory=(
+                process_factory if process_factory is not None
+                else config.process_factory),
+        )
+    executor = HeadlessExecutor(headless_config)
+    before_ns = time.time_ns()
+    try:
+        result = executor.run(ExportSignalDbRequest(
+            source_path=os.path.abspath(str(project_path)),
+            output_path=str(target),
+            pack_member_index=pack_member_index,
+            publish=True,
+            overwrite=False,
+        ))
+    except (HeadlessError, OSError) as exc:
+        raise RuntimeError(f"Ошибка экспорта БД: {exc}") from exc
+    if not result.verified or (
+            result.publication_status is not PublicationStatus.PUBLISHED):
+        detail = result.error or "; ".join(result.warnings) or (
+            result.process_status.value)
+        raise RuntimeError(f"Ошибка экспорта БД: {detail}")
+    try:
+        stat = target.stat()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Ошибка экспорта БД: артефакт не найден: "
+            f"{type(exc).__name__}") from exc
+    if not target.is_file() or stat.st_size <= 0:
+        raise RuntimeError(
+            "Ошибка экспорта БД: артефакт отсутствует или пуст")
+    if stat.st_mtime_ns < before_ns:
+        raise RuntimeError(
+            "Ошибка экспорта БД: артефакт устаревший (записан до запуска)")
+    try:
+        database = SignalDatabase.from_xml(target)
+    except Exception as exc:                                   # noqa: BLE001
+        raise RuntimeError(
+            f"Ошибка экспорта БД: XML не разобран: "
+            f"{type(exc).__name__}: {exc}") from exc
+    if not database.is_loaded:
+        raise RuntimeError("Ошибка экспорта БД: XML не загружен в модель БД")
     return output_path
