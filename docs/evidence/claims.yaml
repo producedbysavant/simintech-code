@@ -914,7 +914,7 @@
     product: SimInTech64
     version: 2.26.6.23
     observed_at: '2026-10-02'
-  reproduction: 'Все четыре комбинации `SetNoCloseAppFlag`/`SetShutdownOnLastRelease` (0 и 1) вели себя одинаково: завершение оставалось случайным (9 наступлений из 22), а с флагом и убитым клиентом сервер остался жив 4 раза из 4. Поэтому библиотека флаг не выставляет, а управляемое завершение делает по точному PID'
+  reproduction: 'Все четыре комбинации `SetNoCloseAppFlag`/`SetShutdownOnLastRelease` (0 и 1) вели себя одинаково: завершение оставалось случайным (9 наступлений из 22), а с флагом и убитым клиентом сервер остался жив 4 раза из 4. Поэтому библиотека флаг не выставляет, а управляемое завершение ведёт по подтверждённой идентичности процесса (`ProcessIdentity`: PID, время создания, путь), а не по одному PID'
   tests: []
 - id: com-createobject-attaches-to-manual-instance
   statement: '`CreateObject` подключается к экземпляру, запущенному вручную (GUI), а COM-запущенные экземпляры (`-Embedding`) не переиспользует'
@@ -944,7 +944,7 @@
     id: test_connect_disconnect
     kind: live
 - id: com-profile-lease-and-identity-shutdown
-  statement: 'COM-клиент берёт общую аренду профиля (`ProfileLease`) до `CreateObject`; назначение в job и завершение идут только по `ProcessIdentity` с обязательным временем создания: путь без времени не доказательство, нечитаемое поле даёт неизвестность, доказанное расхождение времени или пути не завершает чужой процесс и не подтверждает очистку'
+  statement: 'COM-клиент берёт общую аренду профиля (`ProfileLease`) до `CreateObject`; назначение в job и завершение идут только по `ProcessIdentity` с обязательным временем создания: путь без времени не доказательство, нечитаемое поле даёт неизвестность и удерживает аренду, а доказанное расхождение времени или пути означает, что свой процесс исчез (PID переиспользован): чужой процесс не завершается, очистка своего подтверждена и аренда отпускается'
   status: code-confirmed
   source:
     type: source-code
@@ -961,6 +961,9 @@
     kind: unit-fake
   - file: tests/unit/test_com_client.py
     id: test_connect_server_without_pid_keeps_lease_blocked
+    kind: unit-fake
+  - file: tests/unit/test_com_client.py
+    id: test_shutdown_does_not_touch_reused_pid
     kind: unit-fake
   - file: tests/unit/test_headless_process.py
     id: test_process_identity_matches_and_detects_pid_reuse
