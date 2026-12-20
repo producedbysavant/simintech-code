@@ -132,6 +132,8 @@ def test_build_db_export_prt_macro_order_and_marker(tmp_path):
     assert normalized(project) in text
     assert 'initproject(hl_prj, 0);' in text
     assert f'dbexporttoxml(hl_prj, "{normalized(output)}");' in text
+    assert f'hl_manifest = "{normalized(manifest)}";' in text
+    assert 'writelnutf8(hl_fid, "MANIFEST=" + hl_manifest);' in text
     assert 'closeproject(hl_prj, 0);' in text
     assert built.token.token in text
     assert "op-prt" in text

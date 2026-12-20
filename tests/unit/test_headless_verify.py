@@ -78,6 +78,30 @@ def test_marker_success(tmp_path):
     assert result.sha256 == SHA
 
 
+def test_marker_expected_manifest(tmp_path):
+    manifest_ref = str(tmp_path / "meta" / "inputs.json")
+    marker = _write_marker(
+        tmp_path / "marker.txt",
+        extra=f"MANIFEST={manifest_ref.replace(os.sep, '/')}")
+    ok = verify_macro_marker(
+        str(marker), expected_token=TOKEN,
+        expected_manifest=manifest_ref)
+    assert ok.ok is True
+    assert ok.manifest == manifest_ref.replace(os.sep, "/")
+    missing = verify_macro_marker(
+        str(_write_marker(tmp_path / "nom.txt")),
+        expected_manifest=manifest_ref)
+    assert not missing.ok
+    assert "MANIFEST" in missing.error
+    wrong = verify_macro_marker(
+        str(_write_marker(
+            tmp_path / "wrong.txt",
+            extra="MANIFEST=/other/meta/inputs.json")),
+        expected_manifest=manifest_ref)
+    assert not wrong.ok
+    assert "не совпадает" in wrong.error
+
+
 def test_marker_crlf_and_bom_accepted(tmp_path):
     marker = tmp_path / "marker.txt"
     text = (
@@ -262,12 +286,46 @@ def test_verify_result_xprt_valid_and_corrupted(tmp_path):
 
 def test_verify_result_prt_requires_zlib_format(tmp_path):
     good = tmp_path / "good.prt"
-    good.write_bytes(zlib.compress(b"<Header><project/></Header>"))
+    good.write_bytes(zlib.compress(
+        ("<Header><project><page><object>"
+         "<class_name>`Усилитель`</class_name>"
+         "</object></page></project></Header>").encode("utf-8")))
     result = verify_result_file(
         str(good), expected_kind="prt", not_before_ns=_fresh(good))
     assert result.ok is True
     assert result.verified is True
     assert result.kind == "prt"
+    assert result.details["pages"] == 1
+
+    garbage = tmp_path / "garbage.prt"
+    garbage.write_bytes(zlib.compress(b"arbitrary bytes, not a project"))
+    result = verify_result_file(str(garbage))
+    assert result.ok is True
+    assert result.verified is False
+    assert result.error
+    assert result.kind == "prt"
+
+    broken_xml = tmp_path / "broken.prt"
+    broken_xml.write_bytes(zlib.compress(
+        b"<Header><project><page>"))
+    result = verify_result_file(str(broken_xml))
+    assert result.ok is True
+    assert result.verified is False
+    assert result.error
+
+    wrong_root = tmp_path / "wrong.prt"
+    wrong_root.write_bytes(zlib.compress(
+        b"<root><page/></root>"))
+    result = verify_result_file(str(wrong_root))
+    assert result.ok is True
+    assert result.verified is False
+
+    no_page = tmp_path / "nopage.prt"
+    no_page.write_bytes(zlib.compress(
+        b"<Header><project/></Header>"))
+    result = verify_result_file(str(no_page))
+    assert result.ok is True
+    assert result.verified is False
 
     bad_header = tmp_path / "bad.prt"
     bad_header.write_bytes(b"plain text, not zlib")

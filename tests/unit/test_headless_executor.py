@@ -18,6 +18,7 @@ import pytest  # noqa: E402
 from simintech_api.headless import profile as profile_mod  # noqa: E402
 from simintech_api.headless.errors import (  # noqa: E402
     CleanupError,
+    CliValidationError,
     ProfileBusyError,
     ReconciliationRequiredError,
 )
@@ -245,6 +246,7 @@ def _write_macro_results(request):
             "STATUS=ok\n"
             f"PROJECT={manifest['project']}\n"
             f"OUTPUT={manifest['output']}\n"
+            f"MANIFEST={inputs_path}\n"
             f"SHA256={marker_sha}\n"
             "END_MARKER\n")
 
@@ -1145,7 +1147,9 @@ def test_run_project_file_with_saved_output_is_verified(tmp_path):
     executor = HeadlessExecutor(_config(tmp_path, factory=factory))
     result = executor.run(RunProjectRequest(
         source_path=str(source), end_time=10,
-        output_paths=("out.txt",), opid="op-run-output"))
+        output_paths=("out.txt",),
+        expected_lines=("t=0 y=1", "t=10 y=2"),
+        opid="op-run-output"))
     assert result.effect_status is EffectStatus.VERIFIED
     assert result.verified is True
     assert result.artifacts
@@ -1218,10 +1222,116 @@ def test_run_project_validator_and_failed_process(tmp_path):
     source2 = _make_source(tmp_path / "fail")
     result2 = executor2.run(RunProjectRequest(
         source_path=str(source2), end_time=5,
-        output_paths=("out.txt",), opid="op-run-fail"))
+        output_paths=("out.txt",), expected_lines=("data",),
+        opid="op-run-fail"))
     assert result2.process_status is ProcessStatus.FAILED
     assert result2.effect_status is EffectStatus.PARTIAL
     assert result2.verified is False
+
+
+def test_lease_validation_error_leaves_no_dangling_intent(tmp_path):
+    for index, bad in enumerate((
+            {"owner_kind": "bad kind"},
+            {"wait_timeout_ms": -1})):
+        base = tmp_path / f"lease-{index}"
+        base.mkdir()
+        source = _make_source(base)
+
+        def on_spawn(request):
+            argv = list(request.argv)
+            staged_out = argv[argv.index("/saveas") + 1]
+            with open(staged_out, "w", encoding="utf-8") as handle:
+                handle.write(VALID_XPRT)
+
+        factory = FakeFactory(on_spawn=on_spawn)
+        bad_executor = HeadlessExecutor(_config(
+            base, factory=factory, **bad))
+        with pytest.raises(CliValidationError):
+            bad_executor.convert_project(
+                str(source), str(base / "out" / "x.xprt"),
+                opid="op-lease-bad")
+        journal = OperationJournal(str(base / "journal"))
+        assert journal.list_opids() == ()
+        assert journal.reconciliation_state().blocks_new_writes is False
+        assert factory.calls == []
+        good_executor = HeadlessExecutor(_config(base, factory=factory))
+        result = good_executor.convert_project(
+            str(source), str(base / "out" / "x.xprt"),
+            opid="op-lease-good")
+        assert result.verified is True
+
+
+def test_run_project_unverified_for_text_and_unknown_format(tmp_path):
+    source = _make_source(tmp_path)
+
+    def write_plain(request):
+        cwd = pathlib.Path(request.cwd)
+        (cwd / "out.txt").write_text("t=0 y=1\nt=10 y=2\n",
+                                     encoding="utf-8")
+        (cwd / "out.bin").write_bytes(b"fresh but unknown bytes")
+
+    factory = FakeFactory(on_spawn=write_plain)
+    executor = HeadlessExecutor(_config(tmp_path, factory=factory))
+    result = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.txt",), opid="op-run-text"))
+    assert result.process_status is ProcessStatus.COMPLETED
+    assert result.effect_status is EffectStatus.UNVERIFIED
+    assert result.verified is False
+    assert "не проверено" in result.error
+    assert result.artifacts == ()
+
+    result_bin = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.bin",), opid="op-run-bin"))
+    assert result_bin.effect_status is EffectStatus.UNVERIFIED
+    assert result_bin.verified is False
+    assert "не проверен" in result_bin.error
+    assert result_bin.artifacts == ()
+
+    result_bad_lines = executor.run(RunProjectRequest(
+        source_path=str(source), end_time=10,
+        output_paths=("out.txt",),
+        expected_lines=("t=0 y=1", "t=10 y=3"),
+        opid="op-run-badlines"))
+    assert result_bad_lines.effect_status is EffectStatus.UNVERIFIED
+    assert result_bad_lines.verified is False
+    assert "не совпадают" in result_bad_lines.error
+
+
+def test_archive_failure_drops_deleted_workspace_artifacts(tmp_path):
+    source = _make_source(tmp_path)
+    blocker = tmp_path / "artifacts-blocker"
+    blocker.write_bytes(b"file")
+    seen = {}
+
+    def on_spawn(request):
+        argv = list(request.argv)
+        staged_out = argv[argv.index("/saveas") + 1]
+        seen["workspace_out"] = staged_out
+        with open(staged_out, "wb") as handle:
+            handle.write(VALID_PRT)
+
+    factory = FakeFactory(on_spawn=on_spawn)
+    executor = HeadlessExecutor(_config(
+        tmp_path, factory=factory,
+        artifacts_dir=str(blocker)))
+    result = executor.run(SaveAsRequest(
+        source_path=str(source),
+        output_path=str(tmp_path / "out" / "saved.prt"),
+        opid="op-archive-fail", publish=False))
+    assert result.process_status is ProcessStatus.COMPLETED
+    assert result.effect_status is EffectStatus.VERIFIED
+    assert result.cleanup_status is CleanupStatus.CONFIRMED
+    txn_root = os.path.normcase(os.path.abspath(str(tmp_path / "txn")))
+    for item in result.artifacts:
+        item_abs = os.path.normcase(os.path.abspath(item.path))
+        assert os.path.commonpath([item_abs, txn_root]) != txn_root
+        assert os.path.exists(item.path)
+    assert not os.path.exists(seen["workspace_out"])
+    assert any("не сохранён" in item for item in result.warnings)
+    assert any("удалённой рабочей копии" in item
+               for item in result.warnings)
 
 
 # ── вспомогательные API ──────────────────────────────────────────

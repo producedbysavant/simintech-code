@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from dataclasses import replace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
@@ -262,6 +263,37 @@ def test_duplicate_intent_and_result_without_intent(tmp_path):
         journal.write_record(record)
     path = journal.write_record(record, check_intent=False)
     assert os.path.isfile(path)
+
+
+def test_status_fields_block_even_with_false_flag(tmp_path):
+    journal = OperationJournal(str(tmp_path / "journal"))
+    cases = (
+        ("op-partial-raw", dict(
+            effect_status=EffectStatus.PARTIAL,
+            publication_status=PublicationStatus.NOT_PUBLISHED,
+            cleanup_status=CleanupStatus.CONFIRMED)),
+        ("op-pub-unknown", dict(
+            effect_status=EffectStatus.VERIFIED,
+            publication_status=PublicationStatus.UNKNOWN,
+            cleanup_status=CleanupStatus.CONFIRMED)),
+        ("op-clean-unknown", dict(
+            effect_status=EffectStatus.VERIFIED,
+            publication_status=PublicationStatus.NOT_PUBLISHED,
+            cleanup_status=CleanupStatus.INCOMPLETE)),
+    )
+    for opid, kwargs in cases:
+        journal.write_intent(_intent(opid), check_reconciliation=False)
+        record = JournalRecord.from_result(_result(opid, **kwargs))
+        record = replace(record, blocks_new_writes=False)
+        journal.write_record(record)
+    state = journal.reconciliation_state()
+    assert state.blocks_new_writes is True
+    assert state.required is True
+    assert {item[0] for item in cases} <= set(state.blocked_opids)
+    assert all(not journal.can_auto_retry(opid)
+               for opid, _ in cases)
+    with pytest.raises(ReconciliationRequiredError):
+        journal.write_intent(_intent("op-after-raw"))
 
 
 def test_intent_redacts_paths_and_metadata_fields(tmp_path):

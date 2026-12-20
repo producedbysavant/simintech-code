@@ -481,6 +481,7 @@ def build_typed_macro(
     body: list[str] = []
     body.append("initialization")
     body.append('  hl_status = "ok";')
+    body.append(f"  hl_manifest = {_macro_literal(manifest_literal)};")
     if request.kind == "db_export" and project_suffix == ".pak":
         body.append(
             f"  hl_pack = openpack({_macro_literal(project_literal)}, 0);")
@@ -527,6 +528,7 @@ def build_typed_macro(
         f"  writelnutf8(hl_fid, {_macro_literal('PROJECT=' + project_name)});")
     body.append(
         f"  writelnutf8(hl_fid, {_macro_literal('OUTPUT=' + output_name)});")
+    body.append('  writelnutf8(hl_fid, "MANIFEST=" + hl_manifest);')
     body.append(
         f"  writelnutf8(hl_fid, {_macro_literal('SHA256=' + manifest_sha)});")
     body.append(
@@ -550,6 +552,8 @@ def build_typed_macro(
         manifest_sha,
         project_literal,
         output_literal,
+        manifest_literal,
+        "MANIFEST=",
     ]
     if opid:
         expected_snippets.append(opid)
@@ -562,7 +566,6 @@ def build_typed_macro(
         if snippet not in decoded:
             raise CliValidationError(
                 "макрос: проверяемое значение не пережило кодирование")
-    del manifest_literal
     return BuiltMacro(
         text=macro_text,
         data=macro_bytes,

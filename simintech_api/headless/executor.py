@@ -78,6 +78,7 @@ from .protocol import (
 )
 from .verify import (
     FileVerification,
+    verify_artifact,
     verify_macro_marker,
     verify_result_file,
 )
@@ -305,6 +306,8 @@ class RunProjectRequest:
     source_path: str
     end_time: Optional[float] = None
     output_paths: Tuple[str, ...] = ()
+    expected_text: Optional[str] = None
+    expected_lines: Optional[Tuple[str, ...]] = None
     request_id: str = ""
     opid: str = ""
     timeout_s: Optional[float] = None
@@ -318,6 +321,10 @@ class RunProjectRequest:
         object.__setattr__(
             self, "output_paths",
             tuple(str(item) for item in self.output_paths))
+        if self.expected_lines is not None:
+            object.__setattr__(
+                self, "expected_lines",
+                tuple(str(item) for item in self.expected_lines))
 
 
 @dataclass(frozen=True)
@@ -590,7 +597,6 @@ class HeadlessExecutor:
             expected_artifacts=_request_expected_artifacts(request),
             parameters=self._intent_parameters(request),
         )
-        self.journal.begin(intent)
         state = _ExecState(
             opid=opid,
             request_id=request_id,
@@ -610,6 +616,7 @@ class HeadlessExecutor:
             owner_file=self.config.profile_owner_file,
             state_file=self.config.profile_state_file,
         )
+        self.journal.begin(intent)
         result: Optional[OperationResult] = None
         pending: Optional[BaseException] = None
         lease_acquired = False
@@ -765,6 +772,8 @@ class HeadlessExecutor:
         end_time: Optional[float] = None,
         *,
         output_paths: Sequence[str] = (),
+        expected_text: Optional[str] = None,
+        expected_lines: Optional[Sequence[str]] = None,
         request_id: str = "",
         opid: str = "",
         timeout_s: Optional[float] = None,
@@ -778,6 +787,10 @@ class HeadlessExecutor:
             source_path=source_path,
             end_time=end_time,
             output_paths=tuple(output_paths),
+            expected_text=expected_text,
+            expected_lines=(
+                tuple(expected_lines)
+                if expected_lines is not None else None),
             request_id=request_id,
             opid=opid,
             timeout_s=timeout_s,
@@ -1202,6 +1215,29 @@ class HeadlessExecutor:
             warnings.append(
                 "результат опубликован, но очистка не удалась: повторная "
                 "запись не выполняется до сверки")
+        artifacts = result.artifacts
+        if (state.workspace is not None and not state.keep_staged
+                and state.workspace_cleanup_status is CleanupStatus.CONFIRMED
+                and artifacts):
+            root_abs = os.path.normcase(os.path.abspath(state.workspace.root))
+            kept_records = []
+            dropped = 0
+            for item in artifacts:
+                item_abs = os.path.normcase(os.path.abspath(item.path))
+                try:
+                    inside = os.path.commonpath([item_abs, root_abs]) == (
+                        root_abs)
+                except ValueError:
+                    inside = False
+                if inside:
+                    dropped += 1
+                else:
+                    kept_records.append(item)
+            if dropped:
+                warnings.append(
+                    "артефакты из удалённой рабочей копии не сохранены: "
+                    f"{dropped}")
+                artifacts = tuple(kept_records)
         timings = replace(
             result.timings,
             prepare_s=state.prepare_seconds,
@@ -1214,6 +1250,7 @@ class HeadlessExecutor:
             cleanup_status=overall,
             publication_status=publication,
             timings=timings,
+            artifacts=artifacts,
             warnings=tuple(warnings),
             error=error,
             revision_after=state.revision_after or result.revision_after,
@@ -1743,12 +1780,16 @@ class HeadlessExecutor:
             expected_opid=state.opid,
             expected_project=staged.project_path,
             expected_output=workspace_output,
+            expected_manifest=workspace_manifest,
             expected_sha256=built.expected_sha256,
             not_before_ns=not_before_ns,
             deadline_s=self.config.limits.artifact_read_timeout_s,
             clock=self.config.clock, sleep=self.config.sleep,
             poll_interval_s=self.config.limits.artifact_poll_interval_s,
         )
+        manifest_check = verify_artifact(
+            workspace_manifest, role="inputs_manifest",
+            expected_sha256=built.inputs_manifest_sha256)
         artifact_check = verify_result_file(
             workspace_output,
             expected_lines=built.expected_lines,
@@ -1766,9 +1807,12 @@ class HeadlessExecutor:
         expected = [
             self._artifact_record(workspace_output, "macro_output"),
             self._artifact_record(workspace_marker, "marker"),
+            self._artifact_record(workspace_manifest, "inputs_manifest"),
         ]
-        if marker_check.ok:
+        if marker_check.ok and manifest_check.ok:
             actions.append("run_macro:marker_verified")
+        if manifest_check.ok:
+            actions.append("run_macro:manifest_verified")
         if artifact_check.ok and artifact_check.verified:
             actions.append("run_macro:output_verified")
         marker_fp = fingerprint_optional(workspace_marker)
@@ -1786,8 +1830,9 @@ class HeadlessExecutor:
         effect = EffectStatus.UNVERIFIED
         if source_changed:
             effect = (
-                EffectStatus.PARTIAL if (marker_check.ok and artifact_check.ok
-                                         and artifact_check.verified)
+                EffectStatus.PARTIAL if (
+                    marker_check.ok and manifest_check.ok
+                    and artifact_check.ok and artifact_check.verified)
                 else EffectStatus.FAILED)
             error = source_changed
             publication = (
@@ -1800,6 +1845,12 @@ class HeadlessExecutor:
                     EffectStatus.FAILED if marker_present
                     else EffectStatus.UNVERIFIED)
                 error = marker_check.error or "маркер не подтверждён"
+            elif not manifest_check.ok:
+                manifest_present = os.path.exists(workspace_manifest)
+                effect = (
+                    EffectStatus.FAILED if manifest_present
+                    else EffectStatus.UNVERIFIED)
+                error = manifest_check.error or "манифест входов не подтверждён"
             elif not artifact_check.ok:
                 artifact_present = os.path.exists(workspace_output)
                 effect = (
@@ -1813,7 +1864,7 @@ class HeadlessExecutor:
                 effect = EffectStatus.VERIFIED
         else:
             valid_evidence = (
-                marker_check.ok and artifact_check.ok
+                marker_check.ok and manifest_check.ok and artifact_check.ok
                 and artifact_check.verified)
             if valid_evidence:
                 effect = EffectStatus.PARTIAL
@@ -1840,7 +1891,8 @@ class HeadlessExecutor:
                     source_changed = str(exc)
                     effect = (
                         EffectStatus.PARTIAL if (
-                            marker_check.ok and artifact_check.ok
+                            marker_check.ok and manifest_check.ok
+                            and artifact_check.ok
                             and artifact_check.verified)
                         else EffectStatus.FAILED)
                     error = source_changed
@@ -1907,10 +1959,27 @@ class HeadlessExecutor:
                     sha256=archived_marker.sha256,
                     mtime_ns=archived_marker.mtime_ns,
                     fresh=marker_check.ok)]
+            if manifest_check.ok:
+                manifest_name = "inputs.json"
+                if os.path.basename(output_path) == manifest_name:
+                    manifest_name = "meta-inputs.json"
+                archived_manifest = self._archive_artifact(
+                    state, workspace_manifest, manifest_name)
+                if archived_manifest is not None:
+                    artifacts = [
+                        item for item in artifacts
+                        if item.role != "inputs_manifest"
+                    ] + [self._artifact_record(
+                        archived_manifest.path, "inputs_manifest",
+                        size=archived_manifest.size,
+                        sha256=archived_manifest.sha256,
+                        mtime_ns=archived_manifest.mtime_ns,
+                        fresh=True)]
         if process_status is ProcessStatus.COMPLETED and (
                 effect is EffectStatus.VERIFIED):
             actions.append("run_macro:process_completed")
-        del built, marker_check, artifact_check, not_before_ns, marker_fp
+        del built, marker_check, manifest_check, artifact_check
+        del not_before_ns, marker_fp
         return self._complete_result(
             state,
             process_status=process_status,
@@ -2181,6 +2250,12 @@ class HeadlessExecutor:
                 raise PathPolicyError(
                     "output_paths: путь выходит за рабочую копию")
             resolved_outputs.append((safe, target))
+        if (request.expected_text is not None
+                or request.expected_lines is not None) and (
+                len(resolved_outputs) != 1):
+            raise CliValidationError(
+                "expected_text/expected_lines требуют ровно одного "
+                "output_paths")
         command = build_run_project_command(
             mmain, staged.project_path, request.end_time)
         env_map = self._build_env(state, request.env)
@@ -2206,9 +2281,14 @@ class HeadlessExecutor:
         artifacts: List[ArtifactRecord] = []
         proof = False
         output_checks: List[FileVerification] = []
+        single_output = len(resolved_outputs) == 1
         for rel, target in resolved_outputs:
             check = verify_result_file(
                 target,
+                expected_text=(
+                    request.expected_text if single_output else None),
+                expected_lines=(
+                    request.expected_lines if single_output else None),
                 not_before_ns=not_before_ns,
                 max_bytes=self.config.limits.max_artifact_bytes,
                 deadline_s=self.config.limits.artifact_read_timeout_s,
@@ -2216,7 +2296,7 @@ class HeadlessExecutor:
                 poll_interval_s=self.config.limits.artifact_poll_interval_s,
             )
             output_checks.append(check)
-            if check.ok:
+            if check.ok and check.verified:
                 proof = True
                 actions.append("run_project_file:output_verified")
                 archived = self._archive_artifact(state, target, rel)

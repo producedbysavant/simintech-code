@@ -417,6 +417,29 @@ class JournalRecord:
         )
 
 
+def _record_status_flags(
+    record: JournalRecord,
+) -> Tuple[bool, bool, bool]:
+    """Флаги блокировки, неизвестности и публикации без очистки.
+
+    Блокировка вычисляется из самих статусов протокола, а не только из
+    сохранённого поля `blocks_new_writes`: повреждённая или устаревшая запись
+    с `partial`/`unknown` обязана блокировать новые записи.
+    """
+    published_failed = (
+        bool(record.published_with_cleanup_failure)
+        or record.publication_status == "published_cleanup_failed")
+    status_unknown = (
+        record.effect_status in ("partial", "unknown")
+        or record.publication_status in (
+            "unknown", "published_cleanup_failed")
+        or record.cleanup_status in ("incomplete", "unknown")
+        or not record.completed)
+    blocking = status_unknown or bool(record.blocks_new_writes) or (
+        published_failed)
+    return blocking, status_unknown, published_failed
+
+
 @dataclass(frozen=True)
 class ReconciliationState:
     """Состояние сверки журнала перед новой записью."""
@@ -661,16 +684,13 @@ class OperationJournal:
                     continue
                 if record.reconciled:
                     continue
-                if record.published_with_cleanup_failure:
+                blocking, is_unknown, pub_failed = _record_status_flags(
+                    record)
+                if pub_failed:
                     published_failed.append(opid)
-                is_unknown = (
-                    record.effect_status in ("partial", "unknown")
-                    or record.publication_status == "unknown"
-                    or record.cleanup_status in ("incomplete", "unknown")
-                )
                 if is_unknown:
                     unknown.append(opid)
-                if record.blocks_new_writes:
+                if blocking:
                     blocked.append(opid)
                     reasons.append(
                         f"{opid}: статус блокирует новые записи "
@@ -719,15 +739,8 @@ class OperationJournal:
                 return False
             if record.reconciled:
                 return True
-            if record.published_with_cleanup_failure:
-                return False
-            if record.effect_status == "unknown":
-                return False
-            if record.effect_status == "partial":
-                return False
-            if record.publication_status == "unknown":
-                return False
-            if record.cleanup_status in ("incomplete", "unknown"):
+            blocking, is_unknown, pub_failed = _record_status_flags(record)
+            if blocking or is_unknown or pub_failed:
                 return False
         state = self.reconciliation_state()
         if state.blocks_new_writes:

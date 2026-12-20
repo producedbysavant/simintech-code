@@ -1,6 +1,8 @@
 """Рабочая копия, отпечатки, проверка путей и явная публикация."""
 
 import os
+import shutil
+import subprocess
 import sys
 import zlib
 
@@ -124,7 +126,7 @@ def test_stage_pak_relative_members_and_refuse_absolute(tmp_path):
     bad_pak = src / "bad.pak"
     bad_pak.write_text(
         "[Form]\nRect.L=0\n[Common]\nRelativePath=1\n"
-        "[Files]\nCount=1\n0=C:\\Temp\\outside.prt\n"
+        "[Files]\nCount=1\n0=C:/Temp/outside.prt\n"
         "[Active]\n0=1\n[TimeSync]\n0=1\n",
         encoding="utf-8-sig",
     )
@@ -437,3 +439,78 @@ def test_fingerprint_hint_does_not_replace_sha256():
     other = Fingerprint(path="x", size=1, mtime_ns=1, sha256="b" * 64)
     assert fp.same_hint(other)
     assert not fp.content_matches(other)
+
+
+def _create_junction(link, target):
+    if sys.platform != "win32":
+        pytest.skip("junction проверяется только в Windows")
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True, text=True)
+    if proc.returncode != 0:
+        pytest.skip("junction не создан в этом окружении")
+
+
+def _remove_junction(path):
+    try:
+        if os.path.isdir(path) or os.path.exists(path):
+            os.rmdir(str(path))
+    except OSError:
+        pass
+
+
+def test_windows_junction_replaced_root_cleanup_refused(tmp_path):
+    ws = OperationWorkspace.create("op-jroot", policy=_policy(tmp_path))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"keep")
+    shutil.rmtree(ws.root)
+    _create_junction(ws.root, outside)
+    try:
+        with pytest.raises(Exception):
+            ws.cleanup()
+        assert keep.read_bytes() == b"keep"
+        assert os.path.exists(keep)
+    finally:
+        _remove_junction(ws.root)
+    assert keep.read_bytes() == b"keep"
+
+
+def test_windows_junction_inside_workspace_cleanup_safe(tmp_path):
+    path, _ = _make_project(tmp_path)
+    ws = OperationWorkspace.create("op-jinside", policy=_policy(tmp_path))
+    ws.stage(str(path))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_bytes(b"keep")
+    link = os.path.join(ws.root, "evil-link")
+    _create_junction(link, outside)
+    try:
+        ws.cleanup()
+        assert not os.path.exists(ws.root)
+        assert keep.read_bytes() == b"keep"
+        assert not os.path.exists(link)
+    finally:
+        _remove_junction(link)
+
+
+def test_windows_junction_inside_publish_dir_rejected(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "a.txt").write_text("A\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"keep")
+    link = bundle / "link"
+    _create_junction(link, outside)
+    try:
+        with pytest.raises(PublicationError):
+            publish_directory(
+                str(bundle), str(tmp_path / "out" / "artifact"),
+                token="1234567890abcdef")
+        assert (outside / "keep.txt").read_bytes() == b"keep"
+        assert not (tmp_path / "out" / "artifact.current.json").exists()
+    finally:
+        _remove_junction(link)

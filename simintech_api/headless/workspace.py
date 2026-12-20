@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 import zlib
@@ -205,6 +206,42 @@ def same_file(first: str, second: str) -> bool:
     return _path_key(first) == _path_key(second)
 
 
+def _is_reparse_or_link(path: str) -> bool:
+    """Symlink, junction или иная точка повторной сборки Windows."""
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        return False
+    if sys.platform == "win32":
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        attrs = getattr(st, "st_file_attributes", 0)
+        flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if attrs & flag:
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction):
+            try:
+                if bool(isjunction(path)):
+                    return True
+            except OSError:
+                return False
+    return False
+
+
+def _lexically_within(path: str, root: str) -> bool:
+    """Лежит ли путь внутри каталога без разрешения ссылок."""
+    try:
+        child = os.path.normcase(os.path.abspath(path))
+        base = os.path.normcase(os.path.abspath(root))
+        return os.path.commonpath([child, base]) == base
+    except ValueError:
+        return False
+
+
 def _has_symlink_component(path: str) -> bool:
     """Есть ли symlink или junction среди существующих компонент пути."""
     absolute = os.path.abspath(path)
@@ -213,9 +250,9 @@ def _has_symlink_component(path: str) -> bool:
     current = drive + os.sep if drive else os.sep
     for part in parts:
         current = os.path.join(current, part)
-        if not os.path.exists(current) and not os.path.islink(current):
+        if not os.path.exists(current) and not _is_reparse_or_link(current):
             break
-        if os.path.islink(current):
+        if _is_reparse_or_link(current):
             return True
         try:
             resolved = os.path.realpath(current)
@@ -943,7 +980,7 @@ class OperationWorkspace:
                 return False
             if not os.path.isfile(abs_path):
                 raise WorkspaceError(f"зависимость не файл: {rel}")
-            if os.path.islink(abs_path):
+            if _is_reparse_or_link(abs_path):
                 resolved = os.path.realpath(abs_path)
                 if not is_within(resolved, source_dir):
                     raise PathPolicyError(
@@ -1270,9 +1307,10 @@ class OperationWorkspace:
         root = self.root
         if is_network_path(root):
             raise CleanupError("очистка сетевого пути запрещена")
-        if os.path.islink(root):
+        if _is_reparse_or_link(root):
             raise CleanupError(
-                "корень задания подменён ссылкой: очистка отменена")
+                "корень задания подменён ссылкой или junction: очистка "
+                "отменена")
         if not os.path.isdir(root):
             if not os.path.exists(root):
                 self._cleaned = True
@@ -1286,6 +1324,8 @@ class OperationWorkspace:
                 match.group(2) != self.token):
             raise CleanupError(
                 "имя каталога задания не соответствует строгому шаблону")
+        if _is_reparse_or_link(self.manifest_path):
+            raise CleanupError("маркер задания подменён ссылкой")
         try:
             with open(self.manifest_path, encoding="utf-8") as handle:
                 marker = json.load(handle)
@@ -1297,30 +1337,57 @@ class OperationWorkspace:
                 marker.get("token") != self.token):
             raise CleanupError("маркер каталога задания чужой")
         errors: List[str] = []
-        for current, dirs, files in os.walk(
-                root, topdown=False, followlinks=False):
-            for name in files:
-                path = os.path.join(current, name)
+        root_abs = os.path.abspath(root)
+
+        def remove_reparse(path: str) -> None:
+            name = os.path.basename(path)
+            try:
+                os.rmdir(path)
+                return
+            except OSError:
+                pass
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                errors.append(f"{name}: {type(exc).__name__}")
+
+        def remove_tree(path: str) -> None:
+            if not _lexically_within(path, root_abs):
+                errors.append("путь вне каталога задания: удаление отменено")
+                return
+            if _is_reparse_or_link(path):
+                remove_reparse(path)
+                return
+            try:
+                path_stat = os.lstat(path)
+            except OSError as exc:
+                errors.append(
+                    f"{os.path.basename(path)}: {type(exc).__name__}")
+                return
+            if stat.S_ISDIR(path_stat.st_mode):
                 try:
-                    if os.path.islink(path):
-                        os.unlink(path)
-                    else:
-                        os.remove(path)
+                    with os.scandir(path) as entries:
+                        children = sorted(
+                            (entry.path for entry in entries))
                 except OSError as exc:
-                    errors.append(f"{name}: {type(exc).__name__}")
-            for name in dirs:
-                path = os.path.join(current, name)
+                    errors.append(
+                        f"{os.path.basename(path)}: {type(exc).__name__}")
+                    return
+                for child in children:
+                    remove_tree(child)
                 try:
-                    if os.path.islink(path):
-                        os.unlink(path)
-                    else:
-                        os.rmdir(path)
+                    os.rmdir(path)
                 except OSError as exc:
-                    errors.append(f"{name}: {type(exc).__name__}")
-        try:
-            os.rmdir(root)
-        except OSError as exc:
-            errors.append(f"корень: {type(exc).__name__}")
+                    errors.append(
+                        f"{os.path.basename(path)}: {type(exc).__name__}")
+            else:
+                try:
+                    os.remove(path)
+                except OSError as exc:
+                    errors.append(
+                        f"{os.path.basename(path)}: {type(exc).__name__}")
+
+        remove_tree(root_abs)
         if errors:
             raise CleanupError(
                 "очистка задания не завершена: " + "; ".join(errors[:5]))
@@ -1337,7 +1404,7 @@ def _copy_file_atomic(
     if not os.path.isfile(source_path):
         raise PublicationError(
             f"источник публикации не файл: {os.path.basename(source_path)}")
-    if os.path.islink(source_path):
+    if _is_reparse_or_link(source_path):
         raise PublicationError("источник публикации является ссылкой")
     source_fp = compute_fingerprint(source_path)
     if source_fp.size <= 0:
@@ -1451,26 +1518,56 @@ def publish_file(
 
 def _directory_manifest(root: str) -> Tuple[bytes, Tuple[str, ...]]:
     entries: List[Dict[str, Any]] = []
-    for current, dirs, files in os.walk(root, followlinks=False):
-        dirs.sort()
-        files.sort()
-        for name in dirs:
-            path = os.path.join(current, name)
-            if os.path.islink(path):
+    root_abs = os.path.abspath(root)
+    if _is_reparse_or_link(root_abs):
+        raise PublicationError(
+            "каталог для публикации является ссылкой или junction")
+
+    def walk(current: str) -> None:
+        if not _lexically_within(current, root_abs):
+            raise PublicationError(
+                "элемент каталога публикации вне его корня")
+        if _is_reparse_or_link(current):
+            raise PublicationError(
+                "каталог для публикации содержит ссылку или junction")
+        try:
+            with os.scandir(current) as iterator:
+                items = sorted(iterator, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise PublicationError(
+                f"каталог публикации не прочитан: "
+                f"{type(exc).__name__}") from exc
+        for entry in items:
+            path = entry.path
+            if not _lexically_within(path, root_abs):
                 raise PublicationError(
-                    "каталог для публикации содержит ссылку")
-        for name in files:
-            path = os.path.join(current, name)
-            if os.path.islink(path):
+                    "элемент каталога публикации вне его корня")
+            if _is_reparse_or_link(path):
                 raise PublicationError(
-                    "каталог для публикации содержит ссылку")
-            rel = os.path.relpath(path, root).replace("\\", "/")
-            fp = compute_fingerprint(path, relative_path=rel)
-            entries.append({
-                "relative_path": rel,
-                "size": fp.size,
-                "sha256": fp.sha256,
-            })
+                    "каталог для публикации содержит ссылку или junction")
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError as exc:
+                raise PublicationError(
+                    f"элемент каталога не проверен: "
+                    f"{type(exc).__name__}") from exc
+            if is_dir:
+                walk(path)
+            elif is_file:
+                rel = os.path.relpath(path, root_abs).replace("\\", "/")
+                fp = compute_fingerprint(path, relative_path=rel)
+                entries.append({
+                    "relative_path": rel,
+                    "size": fp.size,
+                    "sha256": fp.sha256,
+                })
+            else:
+                raise PublicationError(
+                    "каталог для публикации содержит необычный элемент")
+
+    walk(root_abs)
+    entries.sort(key=lambda item: str(item["relative_path"]))
     payload = json.dumps(
         {"format": "simintech-headless-publish-dir/1", "files": entries},
         ensure_ascii=False, sort_keys=True,
@@ -1545,6 +1642,9 @@ def publish_directory(
             parts = _safe_relative_parts(rel)
             src = os.path.join(
                 source_dir, *rel.replace("\\", "/").split("/"))
+            if _is_reparse_or_link(src):
+                raise PublicationError(
+                    "источник каталога подменён ссылкой или junction")
             dst = os.path.join(version_path, *parts)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             digest = hashlib.sha256()

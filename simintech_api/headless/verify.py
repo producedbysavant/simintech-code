@@ -50,6 +50,7 @@ class MarkerVerification:
     status: str = ""
     project: str = ""
     output: str = ""
+    manifest: str = ""
     sha256: str = ""
     fresh: bool = False
     complete: bool = False
@@ -168,6 +169,13 @@ def _basename_norm(value: str) -> str:
     return text.casefold()
 
 
+def _path_ref_norm(value: str) -> str:
+    text = str(value).strip().replace("\\", "/")
+    while len(text) > 1 and text.endswith("/"):
+        text = text[:-1]
+    return os.path.normcase(text)
+
+
 def verify_macro_marker(
     marker_path: str,
     *,
@@ -175,6 +183,7 @@ def verify_macro_marker(
     expected_opid: str = "",
     expected_project: str = "",
     expected_output: str = "",
+    expected_manifest: str = "",
     expected_sha256: str = "",
     not_before_ns: Optional[int] = None,
     deadline_s: float = 0.0,
@@ -244,14 +253,15 @@ def verify_macro_marker(
     status = fields["STATUS"]
     project = fields["PROJECT"]
     output = fields["OUTPUT"]
+    manifest = fields.get("MANIFEST", "")
     marker_sha = fields["SHA256"].lower()
 
     def fail(message: str, *, complete: bool = True) -> MarkerVerification:
         return MarkerVerification(
             ok=False, error=message, token=token, opid=opid, status=status,
-            project=project, output=output, sha256=marker_sha, fresh=fresh,
-            complete=complete, size=len(data), mtime_ns=mtime_ns,
-            fields=fields)
+            project=project, output=output, manifest=manifest,
+            sha256=marker_sha, fresh=fresh, complete=complete,
+            size=len(data), mtime_ns=mtime_ns, fields=fields)
 
     if not _TOKEN_VALUE_RE.fullmatch(token):
         return fail("недопустимый формат токена маркера")
@@ -273,10 +283,15 @@ def verify_macro_marker(
     if expected_output and (
             _basename_norm(output) != _basename_norm(expected_output)):
         return fail("маркер указывает другой выходной файл")
+    if expected_manifest:
+        if not manifest:
+            return fail("в маркере нет пути к файлу входов MANIFEST")
+        if _path_ref_norm(manifest) != _path_ref_norm(expected_manifest):
+            return fail("путь файла входов в маркере не совпадает")
     return MarkerVerification(
         ok=True, token=token, opid=opid, status=status, project=project,
-        output=output, sha256=marker_sha, fresh=fresh, complete=True,
-        size=len(data), mtime_ns=mtime_ns, fields=fields)
+        output=output, manifest=manifest, sha256=marker_sha, fresh=fresh,
+        complete=True, size=len(data), mtime_ns=mtime_ns, fields=fields)
 
 
 def verify_artifact(
@@ -407,9 +422,48 @@ def _verify_prt(raw: bytes) -> FileVerification:
             ok=False, error=f"повреждённый .prt: {type(exc).__name__}")
     if not inflated:
         return FileVerification(ok=False, error="распакованный .prt пуст")
+    details: Dict[str, Any] = {"inflated_size": len(inflated)}
+    try:
+        text = decode_text_bytes(inflated)
+    except UnicodeDecodeError:
+        return FileVerification(
+            ok=True, verified=False, kind="prt",
+            error="содержимое .prt не подтверждено структурой проекта",
+            details={**details, "mode": "binary"})
+    if "\x00" in text or "<" not in text or ">" not in text:
+        return FileVerification(
+            ok=True, verified=False, kind="prt",
+            error="содержимое .prt не подтверждено структурой проекта",
+            details={**details, "mode": "non-xml"})
+    root, parse_error = _parse_xml_text(inflated)
+    if root is None:
+        return FileVerification(
+            ok=True, verified=False, kind="prt",
+            error=f"содержимое .prt не разобрано как проект: {parse_error}",
+            details={**details, "mode": "broken-xml"})
+    root_tag = _local_tag(root.tag).lower()
+    if root_tag not in ("header", "project"):
+        return FileVerification(
+            ok=True, verified=False, kind="prt",
+            error=f"корень .prt не Header/project: {root_tag!r}",
+            details={**details, "mode": "xml", "root": root_tag})
+    pages = 0
+    objects = 0
+    for element in root.iter():
+        tag = _local_tag(element.tag).lower()
+        if tag == "page":
+            pages += 1
+        elif tag == "object" or re.fullmatch(r"object_\d+", tag):
+            objects += 1
+    if pages < 1:
+        return FileVerification(
+            ok=True, verified=False, kind="prt",
+            error="в .prt нет главной страницы <page>",
+            details={**details, "mode": "xml", "root": root_tag})
     return FileVerification(
         ok=True, verified=True, kind="prt",
-        details={"inflated_size": len(inflated)})
+        details={**details, "mode": "xml", "root": root_tag,
+                 "pages": pages, "objects": objects})
 
 
 def _verify_pak(raw: bytes, path: str) -> FileVerification:
@@ -488,6 +542,7 @@ def verify_result_file(
         return FileVerification(
             ok=True, verified=result.verified, kind="prt", path=path,
             size=size, sha256=digest, mtime_ns=mtime_ns,
+            error=result.error,
             details={**base_details, **result.details})
     if kind == "xml":
         root, trim_error = _parse_xml_text(data)
