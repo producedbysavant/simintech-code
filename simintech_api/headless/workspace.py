@@ -754,7 +754,13 @@ def _read_project_text(path: str, max_bytes: Optional[int]) -> Optional[str]:
     return text
 
 
-def _audit_pak_paths(project_path: str) -> ProjectAuditResult:
+def _audit_pak_paths(
+    project_path: str,
+    *,
+    allowed_roots: Sequence[str] = (),
+    max_bytes: Optional[int] = None,
+    seen: Optional[set[str]] = None,
+) -> ProjectAuditResult:
     from simintech_api.exceptions import PackError
     from simintech_api.pak import load_pack
 
@@ -765,32 +771,53 @@ def _audit_pak_paths(project_path: str) -> ProjectAuditResult:
             AUDIT_UNVERIFIABLE, (),
             f"пакет не разобран для анализа путей: {type(exc).__name__}")
     findings: List[OutputFinding] = []
+    resolved_members: List[Path] = []
     for project in pack.projects:
         name = str(project.name)
+        resolved = pack.resolve(project)
         if is_network_path(name):
             findings.append(OutputFinding(
                 path=project_path, kind="network", value=name,
                 detail="сетевая ссылка участника пакета запрещена"))
-        elif is_absolute_path(name) or pack.resolve(project) is None \
+        elif is_absolute_path(name) or resolved is None \
                 or _looks_like_relative_escape(name):
             findings.append(OutputFinding(
                 path=project_path, kind="absolute", value=name,
                 detail="участник пакета вне разрешённого каталога"))
+        else:
+            resolved_members.append(resolved)
     if findings:
         return ProjectAuditResult(
             AUDIT_FORBIDDEN, tuple(findings), "найдены недопустимые пути")
+    visited = set(seen or ())
+    visited.add(_path_key(project_path))
+    for member in resolved_members:
+        key = _path_key(str(member))
+        if key in visited:
+            return ProjectAuditResult(
+                AUDIT_UNVERIFIABLE, (),
+                "циклическая ссылка участников пакета не проверена")
+        child = _audit_project_path(
+            str(member), allowed_roots=allowed_roots,
+            max_bytes=max_bytes, seen=visited)
+        if child.status == AUDIT_FORBIDDEN:
+            return child
+        if child.status == AUDIT_UNVERIFIABLE:
+            return child
     return ProjectAuditResult(AUDIT_VERIFIED, (), "")
 
 
-def audit_project_outputs_result(
+def _audit_project_path(
     project_path: str,
     *,
-    allowed_roots: Sequence[str] = (),
-    max_bytes: Optional[int] = None,
+    allowed_roots: Sequence[str],
+    max_bytes: Optional[int],
+    seen: set[str],
 ) -> ProjectAuditResult:
-    """Проверить внешние пути проекта: verified, forbidden или unverifiable."""
     if os.path.splitext(project_path)[1].lower() == ".pak":
-        return _audit_pak_paths(project_path)
+        return _audit_pak_paths(
+            project_path, allowed_roots=allowed_roots,
+            max_bytes=max_bytes, seen=seen)
     text, reason = _read_project_text_result(project_path, max_bytes)
     if text is None:
         return ProjectAuditResult(AUDIT_UNVERIFIABLE, (), reason)
@@ -825,6 +852,18 @@ def audit_project_outputs_result(
             AUDIT_UNVERIFIABLE, (),
             "XML проекта не разобран для потокового анализа путей")
     return ProjectAuditResult(AUDIT_VERIFIED, (), "")
+
+
+def audit_project_outputs_result(
+    project_path: str,
+    *,
+    allowed_roots: Sequence[str] = (),
+    max_bytes: Optional[int] = None,
+) -> ProjectAuditResult:
+    """Проверить внешние пути проекта: verified, forbidden или unverifiable."""
+    return _audit_project_path(
+        project_path, allowed_roots=allowed_roots,
+        max_bytes=max_bytes, seen=set())
 
 
 def audit_project_outputs(

@@ -746,3 +746,24 @@ def test_publish_directory_rejects_reserved_manifest_name(tmp_path):
         publish_directory(
             str(upper), str(tmp_path / "out" / "artifact2"),
             token="abcdef0123456789")
+
+
+def test_audit_pak_scans_member_contents(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    xml = (
+        "<Header><project><value>C:/Temp/out.txt</value></project></Header>"
+    )
+    header = bytearray(135)
+    header[0:4] = (135).to_bytes(4, "little")
+    header[8] = 1
+    (src / "member.prt").write_bytes(zlib.compress(
+        bytes(header) + xml.encode("utf-8")))
+    pak = src / "pack.pak"
+    pak.write_text(
+        "[Form]\nRect.L=0\n[Common]\nRelativePath=1\n"
+        "[Files]\nCount=1\n0=member.prt\n[Active]\n0=1\n"
+        "[TimeSync]\n0=1\n", encoding="utf-8-sig")
+    result = workspace_mod.audit_project_outputs_result(str(pak))
+    assert result.status == workspace_mod.AUDIT_FORBIDDEN
+    assert any(item.kind == "absolute" for item in result.findings)
