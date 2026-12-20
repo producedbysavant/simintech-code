@@ -123,9 +123,11 @@ class COMClient:
 
         try:
             import comtypes.client
-        except ImportError as exc:  # pragma: no cover — только Windows
+        except ImportError as exc:  # pragma: no cover - только Windows
             raise ComConnectionError(
-                "Библиотека comtypes не установлена: pip install comtypes"
+                "Библиотека comtypes не установлена. Установите "
+                "необязательную группу COM: pip install "
+                "\"simintech-api[com]\""
             ) from exc
 
         # COM инициализируется ПО ПОТОКАМ. comtypes вызывает CoInitializeEx
