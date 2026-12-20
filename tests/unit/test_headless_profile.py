@@ -392,21 +392,24 @@ def test_create_failure_clears_process_owner(profile_files):
         assert retry.acquired is True
 
 
-def test_backend_unsupported_still_serializes_process_locally(profile_files):
+def test_unsupported_backend_refuses_acquisition(profile_files):
     backend = FakeBackend(supported=False)
-    first = profile.ProfileLease(owner_kind="cli", backend=backend)
-    first.acquire()
-    try:
-        assert backend.created == []
-        assert backend.waits == []
-        assert (profile_files / "sitECRT-com-session.owner").exists()
-        second = profile.ProfileLease(
-            owner_kind="cli", opid="op-2", backend=backend)
-        with pytest.raises(ProfileBusyError):
-            second.acquire()
-    finally:
-        first.release()
+    lease = profile.ProfileLease(owner_kind="cli", backend=backend)
+    with pytest.raises(OwnershipUnknownError) as exc:
+        lease.acquire()
+    assert "недоступен" in str(exc.value)
+    assert lease.acquired is False
+    assert lease.is_held() is False
+    assert backend.created == []
+    assert backend.waits == []
     assert not (profile_files / "sitECRT-com-session.owner").exists()
+    assert not (profile_files / "sitECRT-com-session.state.json").exists()
+    assert profile._process_owner is None
+
+    good = FakeBackend()
+    with profile.ProfileLease(backend=good) as fresh:
+        assert fresh.acquired is True
+    assert good.holder is None
 
 
 def test_context_manager_releases_on_exit(profile_files):
@@ -420,6 +423,81 @@ def test_context_manager_releases_on_exit(profile_files):
     assert lease.acquired is False
     assert backend.holder is None
     assert not (profile_files / "sitECRT-com-session.owner").exists()
+
+
+def test_release_unconfirmed_inside_with_keeps_lock_diagnostic(profile_files):
+    backend = FakeBackend()
+    lease = profile.ProfileLease(
+        owner_kind="cli", opid="op-with", backend=backend)
+    with pytest.raises(CleanupError) as exc:
+        with lease:
+            lease.release(
+                cleanup_confirmed=False, cleanup_error="процесс жив")
+    assert "процесс жив" in str(exc.value)
+    assert lease.acquired is True
+    assert lease.is_held() is True
+    assert backend.releases == []
+    assert backend.holder == 100
+    owner = profile_files / "sitECRT-com-session.owner"
+    state_path = profile_files / "sitECRT-com-session.state.json"
+    assert owner.exists()
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["cleanup_status"] == "unknown"
+    assert state["cleanup_error"] == "процесс жив"
+    lease.release()
+    assert lease.is_held() is False
+    assert backend.releases == [100]
+    assert not owner.exists()
+
+
+def test_caught_unconfirmed_release_inside_with_still_keeps_lock(
+        profile_files):
+    backend = FakeBackend()
+    lease = profile.ProfileLease(
+        owner_kind="cli", opid="op-caught", backend=backend)
+    with lease:
+        with pytest.raises(CleanupError):
+            lease.release(
+                cleanup_confirmed=False, cleanup_error="не проверить очистку")
+    assert lease.is_held() is True
+    assert backend.releases == []
+    assert backend.holder == 100
+    state = json.loads(
+        (profile_files / "sitECRT-com-session.state.json").read_text(
+            encoding="utf-8"))
+    assert state["cleanup_status"] == "unknown"
+    assert state["cleanup_error"] == "не проверить очистку"
+    lease.release()
+    assert lease.is_held() is False
+    assert backend.releases == [100]
+
+
+def test_exception_escaping_with_keeps_profile_locked(profile_files):
+    backend = FakeBackend()
+    lease = profile.ProfileLease(
+        owner_kind="cli", opid="op-exc", backend=backend)
+    with pytest.raises(RuntimeError, match="сбой внутри"):
+        with lease:
+            assert lease.acquired is True
+            raise RuntimeError("сбой внутри")
+
+    assert lease.acquired is True
+    assert lease.is_held() is True
+    assert backend.releases == []
+    assert backend.holder == 100
+    owner = profile_files / "sitECRT-com-session.owner"
+    state_path = profile_files / "sitECRT-com-session.state.json"
+    assert owner.exists()
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["cleanup_status"] == "unknown"
+    assert "RuntimeError" in state["cleanup_error"]
+    assert "сбой внутри" in state["cleanup_error"]
+    assert "RuntimeError" in lease.diagnostic_error
+    lease.release()
+    assert lease.is_held() is False
+    assert backend.releases == [100]
+    assert not owner.exists()
+    assert not state_path.exists()
 
 
 def test_win32_mutex_backend_uses_shared_name_through_kernel32():

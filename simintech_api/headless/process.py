@@ -18,6 +18,7 @@ Job - отдельная группа процессов (`start_new_session`).
 from __future__ import annotations
 
 import math
+import ntpath
 import os
 import signal
 import subprocess
@@ -94,6 +95,18 @@ class MonotonicDeadline:
         return min(remaining, limit)
 
 
+def _normalize_executable(path: str) -> str:
+    """Нормализация пути исполняемого файла без привязки к хосту."""
+    windows_style = (
+        path.startswith("\\\\")
+        or (len(path) >= 2 and path[1] == ":")
+        or "\\" in path
+    )
+    if sys.platform == "win32" or windows_style:
+        return ntpath.normcase(path)
+    return os.path.normcase(path)
+
+
 @dataclass(frozen=True)
 class ProcessIdentity:
     """Идентичность собственного процесса для диагностики и сверки."""
@@ -118,8 +131,9 @@ class ProcessIdentity:
         if self.executable:
             if not other.executable:
                 return False
-            if os.path.normcase(self.executable) != os.path.normcase(
-                    other.executable):
+            if _normalize_executable(
+                    self.executable) != _normalize_executable(
+                        other.executable):
                 return False
             compared = True
         return compared
@@ -352,6 +366,10 @@ class _PopenRawProcess:
     def poll(self) -> Optional[int]:
         code = self._proc.poll()
         return None if code is None else int(code)
+
+    def terminate_suspended(self) -> None:
+        """Завершить собственный только что созданный процесс по его Popen."""
+        self._proc.kill()
 
     def close(self) -> None:
         for stream in (self.stdout, self.stderr):
@@ -735,7 +753,11 @@ class ProcessRunner:
         raw: Optional[RawProcess] = None
         pump: Optional[BoundedStreamPump] = None
         identity: Optional[ProcessIdentity] = None
-        prepared = False
+        state: Dict[str, bool] = {
+            "spawned": False,
+            "assigned": False,
+            "handled": False,
+        }
         settled = False
         cleanup_status = CleanupStatus.NOT_STARTED
         cleanup_error = ""
@@ -761,6 +783,7 @@ class ProcessRunner:
                 raise ProcessLaunchError(
                     f"не удалось запустить {request.argv[0]!r}: "
                     f"{type(exc).__name__}: {exc}") from exc
+            state["spawned"] = True
             job_id: Optional[str] = None
             if self.is_windows:
                 assert self.kernel32 is not None
@@ -768,10 +791,9 @@ class ProcessRunner:
                 assert job.handle is not None
                 job_id = job.job_id
                 self._prepare_windows_process(
-                    raw, job, request, warnings)
+                    raw, job, request, warnings, state)
             else:
                 job_id = f"pgid:{int(raw.pid)}"
-            prepared = True
             identity = self._capture_identity(raw.pid, job_id)
             pump = BoundedStreamPump(
                 raw.stdout,
@@ -858,9 +880,15 @@ class ProcessRunner:
             settled = True
             return outcome
         except BaseException:
-            if not settled and prepared and raw is not None:
+            if (
+                not settled
+                and raw is not None
+                and state["spawned"]
+                and not state["handled"]
+            ):
                 self._emergency_cleanup(
-                    raw, job, identity, request, warnings)
+                    raw, job, identity, request, warnings,
+                    assigned=state["assigned"])
             raise
         finally:
             if pump is not None:
@@ -883,15 +911,19 @@ class ProcessRunner:
         identity: Optional[ProcessIdentity],
         request: SpawnRequest,
         warnings: List[str],
+        *,
+        assigned: bool,
     ) -> None:
         """Убрать своё дерево при исключении после старта процесса."""
         if self.is_windows:
-            if job is not None and job.handle is not None:
+            if assigned and job is not None and job.handle is not None:
                 try:
                     job.terminate(1)
                     job.wait_empty(request.terminate_grace_s)
                 except Exception:                              # noqa: BLE001
                     pass
+            else:
+                self._terminate_own_suspended(raw, request)
             return
         try:
             if not self._group_alive(raw.pid):
@@ -908,12 +940,38 @@ class ProcessRunner:
         except Exception:                                  # noqa: BLE001
             pass
 
+    def _terminate_own_suspended(
+        self, raw: RawProcess, request: SpawnRequest
+    ) -> bool:
+        """Завершить собственный приостановленный процесс без чужого PID."""
+        if self.kernel32 is None:
+            return False
+        terminated = False
+        if raw.native_handle is not None:
+            ok, _ = self.kernel32.terminate_process_handle(
+                raw.native_handle, 1)
+            terminated = bool(ok)
+        if not terminated:
+            terminator = getattr(raw, "terminate_suspended", None)
+            if not callable(terminator):
+                terminator = getattr(raw, "kill", None)
+            if callable(terminator):
+                try:
+                    terminator()
+                    terminated = True
+                except Exception:                              # noqa: BLE001
+                    terminated = False
+        if not terminated:
+            return False
+        return self._wait_own_suspended_exit(raw, request.terminate_grace_s)
+
     def _prepare_windows_process(
         self,
         raw: RawProcess,
         job: JobObject,
         request: SpawnRequest,
         warnings: List[str],
+        state: Dict[str, bool],
     ) -> None:
         assert self.kernel32 is not None
         process_handle = raw.native_handle
@@ -921,52 +979,61 @@ class ProcessRunner:
         if process_handle is None:
             process_handle, open_error = self.kernel32.open_process(raw.pid)
             if not process_handle:
-                raise ProcessLaunchError(
+                state["handled"] = True
+                if self._terminate_own_suspended(raw, request):
+                    raise ProcessLaunchError(
+                        f"не удалось открыть собственный процесс PID "
+                        f"{raw.pid} для включения в Job (код {open_error}); "
+                        f"запуск отвергнут, собственный приостановленный "
+                        f"процесс завершён")
+                raise CleanupError(
                     f"не удалось открыть собственный процесс PID {raw.pid} "
-                    f"для включения в Job (код {open_error})")
+                    f"для включения в Job (код {open_error}) и завершить "
+                    f"его; очистка не подтверждена")
             opened_handle = True
-        assigned, assign_error = job.assign(process_handle)
-        if not assigned:
-            terminated, term_error = self.kernel32.terminate_process_handle(
-                process_handle, 1)
+        try:
+            assigned, assign_error = job.assign(process_handle)
+            if not assigned:
+                state["handled"] = True
+                terminated, term_error = (
+                    self.kernel32.terminate_process_handle(
+                        process_handle, 1))
+                exited = self._wait_own_suspended_exit(
+                    raw, request.terminate_grace_s)
+                if not terminated:
+                    raise CleanupError(
+                        f"не удалось включить процесс в Job Object "
+                        f"(код {assign_error}) и завершить собственный "
+                        f"приостановленный процесс (код {term_error})")
+                if not exited:
+                    raise CleanupError(
+                        f"не удалось включить процесс в Job Object "
+                        f"(код {assign_error}); завершение собственного "
+                        f"приостановленного процесса не подтверждено")
+                warnings.append(
+                    "процесс не включён в Job; собственный приостановленный "
+                    "процесс завершён, запуск отвергнут")
+                raise ProcessLaunchError(
+                    f"не удалось включить процесс в Job Object "
+                    f"(код {assign_error}); запуск отвергнут, собственный "
+                    f"приостановленный процесс завершён")
+            state["assigned"] = True
+            resumed, resume_error = job.resume(raw.pid)
+            if not resumed:
+                state["handled"] = True
+                _terminated, term_error = job.terminate(1)
+                empty = job.wait_empty(request.terminate_grace_s)
+                if not empty:
+                    raise CleanupError(
+                        f"процесс не возобновлён (код {resume_error}), а "
+                        f"подтвердить исчезновение своей Job не удалось "
+                        f"(код завершения {term_error})")
+                raise ProcessLaunchError(
+                    f"не удалось возобновить процесс после включения в Job "
+                    f"(код {resume_error}); собственная Job завершена")
+        finally:
             if opened_handle:
                 self.kernel32.close_handle(process_handle)
-            exited = self._wait_own_suspended_exit(
-                raw, request.terminate_grace_s)
-            if not terminated:
-                raise CleanupError(
-                    f"не удалось включить процесс в Job Object "
-                    f"(код {assign_error}) и завершить собственный "
-                    f"приостановленный процесс (код {term_error})")
-            if not exited:
-                raise CleanupError(
-                    f"не удалось включить процесс в Job Object "
-                    f"(код {assign_error}); завершение собственного "
-                    f"приостановленного процесса не подтверждено")
-            warnings.append(
-                "процесс не включён в Job; собственный приостановленный "
-                "процесс завершён, запуск отвергнут")
-            raise ProcessLaunchError(
-                f"не удалось включить процесс в Job Object "
-                f"(код {assign_error}); запуск отвергнут, собственный "
-                f"приостановленный процесс завершён")
-        resumed, resume_error = job.resume(raw.pid)
-        if not resumed:
-            terminated, term_error = job.terminate(1)
-            del terminated
-            empty = job.wait_empty(request.terminate_grace_s)
-            if opened_handle:
-                self.kernel32.close_handle(process_handle)
-            if not empty:
-                raise CleanupError(
-                    f"процесс не возобновлён (код {resume_error}), а "
-                    f"подтвердить исчезновение своей Job не удалось "
-                    f"(код завершения {term_error})")
-            raise ProcessLaunchError(
-                f"не удалось возобновить процесс после включения в Job "
-                f"(код {resume_error}); собственная Job завершена")
-        if opened_handle:
-            self.kernel32.close_handle(process_handle)
 
     def _wait_own_suspended_exit(
         self, raw: RawProcess, grace_s: float

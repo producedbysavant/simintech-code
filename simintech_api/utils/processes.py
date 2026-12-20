@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import ntpath
 import os
 import subprocess
 import sys
@@ -79,6 +80,23 @@ def wait_for_pid_exit(
 _IDENTITY_TIME_TOLERANCE = 0.001
 
 
+def normalize_executable_path(path: str) -> str:
+    """Нормализовать путь исполняемого файла для сравнения идентичности.
+
+    На Windows и для Windows-стиля путей (диск, UNC, обратные слэши)
+    применяется `ntpath.normcase`: регистр и разделители не различаются.
+    На POSIX обычные пути остаются регистрозависимыми.
+    """
+    windows_style = (
+        path.startswith("\\\\")
+        or (len(path) >= 2 and path[1] == ":")
+        or "\\" in path
+    )
+    if sys.platform == "win32" or windows_style:
+        return ntpath.normcase(path)
+    return os.path.normcase(path)
+
+
 def identity_matches(
     expected_created_at: Optional[float],
     expected_executable: str,
@@ -103,7 +121,8 @@ def identity_matches(
     if expected_executable:
         if not executable:
             return False
-        if os.path.normcase(expected_executable) != os.path.normcase(executable):
+        if normalize_executable_path(
+                expected_executable) != normalize_executable_path(executable):
             return False
         compared = True
     return compared

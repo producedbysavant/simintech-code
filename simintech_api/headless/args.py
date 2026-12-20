@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import ntpath
 import os
 import re
 import sys
@@ -301,6 +302,32 @@ def _default_mmain_candidates(platform: Optional[str] = None) -> List[str]:
     return ["/mnt/c/SimInTech64/bin/mmain.exe"]
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_windows_style_path(value: str) -> bool:
+    """Похож ли путь на Windows-путь (диск, UNC или обратные слэши)."""
+    if not value:
+        return False
+    return (
+        bool(_WINDOWS_DRIVE_RE.match(value))
+        or value.startswith("\\\\")
+        or "\\" in value
+    )
+
+
+def _join_candidate_path(base: str, *parts: str) -> str:
+    if _is_windows_style_path(base):
+        return ntpath.join(base, *parts)
+    return os.path.join(base, *parts)
+
+
+def _absolute_path(path: str) -> str:
+    if _is_windows_style_path(path):
+        return ntpath.abspath(path)
+    return os.path.abspath(path)
+
+
 def _resolve_mmain_candidate(
         value: str,
         exists: Callable[[str], bool],
@@ -310,8 +337,8 @@ def _resolve_mmain_candidate(
     if exists(value):
         return value
     if isdir(value):
-        for suffix in ("mmain.exe", os.path.join("bin", "mmain.exe")):
-            candidate = os.path.join(value, suffix)
+        for parts in (("mmain.exe",), ("bin", "mmain.exe")):
+            candidate = _join_candidate_path(value, *parts)
             if exists(candidate):
                 return candidate
     return None
@@ -343,19 +370,19 @@ def find_mmain(
         if found is None:
             raise MmainNotFoundError(
                 f"mmain.exe не найден по явному пути: {explicit}")
-        return os.path.abspath(found)
+        return _absolute_path(found)
 
     for variable in ("SIMINTECH_MMAIN", "SIMINTECH_PATH", "SIMINTECH"):
         raw = (environment.get(variable) or "").strip()
         found = _resolve_mmain_candidate(raw, is_file, is_dir)
         if found is not None:
-            return os.path.abspath(found)
+            return _absolute_path(found)
 
     candidates = list(candidate_paths) if candidate_paths is not None \
         else _default_mmain_candidates(platform)
     for candidate in candidates:
         if is_file(candidate):
-            return os.path.abspath(candidate)
+            return _absolute_path(candidate)
 
     checked = ", ".join(candidates) if candidates else "нет кандидатов"
     raise MmainNotFoundError(

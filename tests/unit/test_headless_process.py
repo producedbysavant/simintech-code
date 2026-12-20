@@ -56,6 +56,11 @@ class FakeProcess:
         self.stderr = io.BytesIO(stderr)
         self.returncode = exit_code
         self.closed = False
+        self.terminate_suspended_calls = 0
+
+    def terminate_suspended(self):
+        self.terminate_suspended_calls += 1
+        self.finish(1)
 
     def finish(self, code=0):
         self.returncode = int(code)
@@ -964,3 +969,85 @@ def test_posix_sigkill_sent_to_children_after_leader_exited():
     assert outcome.timed_out is True
     assert outcome.cleanup_status is CleanupStatus.CONFIRMED
     assert [sig for _, sig in env.kills] == [SIGTERM, SIGKILL]
+
+
+def test_open_process_failure_terminates_own_suspended_process():
+    clock = FakeClock()
+    kernel = FakeKernel32()
+    kernel.open_process_result = (None, 5)
+    process = FakeProcess(native_handle=None)
+    runner = _windows_runner(kernel, FakeFactory(process), clock)
+
+    with pytest.raises(ProcessLaunchError) as exc:
+        runner.run(_request())
+
+    assert "открыть" in str(exc.value)
+    assert process.terminate_suspended_calls == 1
+    assert process.returncode == 1
+    assert not any(
+        call[0] in ("assign_process", "resume_process")
+        for call in kernel.calls)
+    assert not any(call[0] == "terminate_job" for call in kernel.calls)
+    assert 100 in kernel.closed
+    assert process.closed is True
+
+
+def test_open_process_failure_without_termination_reports_cleanup_error():
+    clock = FakeClock()
+    kernel = FakeKernel32()
+    kernel.open_process_result = (None, 5)
+    process = FakeProcess(native_handle=None)
+    process.terminate_suspended = None  # type: ignore[assignment]
+    runner = _windows_runner(kernel, FakeFactory(process), clock)
+
+    with pytest.raises(CleanupError) as exc:
+        runner.run(_request())
+
+    assert "очистка не подтверждена" in str(exc.value)
+    assert 100 in kernel.closed
+    assert process.closed is True
+
+
+def test_unexpected_pre_prepare_exception_terminates_own_suspended():
+    clock = FakeClock()
+    kernel = FakeKernel32()
+    process = FakeProcess(native_handle=901)
+    kernel.on_terminate_process = lambda: process.finish(1)
+
+    def broken_assign(job_handle, process_handle):
+        kernel.calls.append(("assign_process", job_handle, process_handle))
+        raise RuntimeError("сбой назначения")
+
+    kernel.assign_process = broken_assign  # type: ignore[assignment]
+    runner = _windows_runner(kernel, FakeFactory(process), clock)
+
+    with pytest.raises(RuntimeError, match="сбой назначения"):
+        runner.run(_request())
+
+    assert ("terminate_process_handle", 901, 1) in kernel.calls
+    assert not any(call[0] == "resume_process" for call in kernel.calls)
+    assert not any(call[0] == "terminate_job" for call in kernel.calls)
+    assert 100 in kernel.closed
+    assert process.closed is True
+
+
+def test_unexpected_exception_after_assign_terminates_own_job():
+    clock = FakeClock()
+    kernel = FakeKernel32()
+    process = FakeProcess(native_handle=901)
+    kernel.on_terminate_job = lambda: process.finish(1)
+
+    def broken_resume(pid):
+        kernel.calls.append(("resume_process", pid))
+        raise RuntimeError("сбой возобновления")
+
+    kernel.resume_process = broken_resume  # type: ignore[assignment]
+    runner = _windows_runner(kernel, FakeFactory(process), clock)
+
+    with pytest.raises(RuntimeError, match="сбой возобновления"):
+        runner.run(_request())
+
+    assert ("assign_process", 100, 901) in kernel.calls
+    assert ("terminate_job", 100, 1) in kernel.calls
+    assert 100 in kernel.closed
+    assert process.closed is True

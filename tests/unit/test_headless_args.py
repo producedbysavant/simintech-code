@@ -1,5 +1,6 @@
 """Headless-аргументы: поиск mmain, валидация, кодировки, коды и argv."""
 
+import ntpath
 import os
 import sys
 
@@ -108,11 +109,11 @@ def test_find_mmain_uses_injectable_exists_and_isdir():
         exists=lambda path: path == candidate,
         isdir=lambda path: path == root,
     )
-    assert found == os.path.abspath(candidate)
+    assert found == ntpath.abspath(candidate)
 
 
 def test_find_mmain_default_candidates_and_platform():
-    expected = os.path.abspath(r"C:\SimInTech64\bin\mmain.exe")
+    expected = ntpath.abspath(r"C:\SimInTech64\bin\mmain.exe")
     found = args.find_mmain(
         env={},
         platform="win32",

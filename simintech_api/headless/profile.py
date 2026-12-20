@@ -372,30 +372,35 @@ class ProfileMutex:
         handle: Optional[int] = None
         warnings: List[str] = []
         try:
-            if self._backend.supported():
-                handle = self._backend.create(MUTEX_NAME)
-                if handle is None:
-                    raise HeadlessError(
-                        "не удалось создать мьютекс профиля SimInTech: "
-                        "система не дала дескриптор")
-                result = int(self._backend.wait(handle, self._wait_timeout_ms))
-                if result == WAIT_OBJECT_0:
-                    pass
-                elif result == WAIT_ABANDONED:
-                    warnings.append(
-                        "WAIT_ABANDONED: прежний держатель замка профиля "
-                        "завершился аварийно; замок взят, состояние прежнего "
-                        "владельца не подтверждено")
-                elif result == WAIT_TIMEOUT:
-                    self._backend.close(handle)
-                    handle = None
-                    raise self._remote_busy_error()
-                else:
-                    self._backend.close(handle)
-                    handle = None
-                    raise OwnershipUnknownError(
-                        f"WaitForSingleObject вернул {result:#x}: владение "
-                        f"замком профиля не подтверждено")
+            if not self._backend.supported():
+                raise OwnershipUnknownError(
+                    "Межпроцессный замок профиля недоступен: бэкенд не "
+                    "поддерживает именованный мьютекс или межпроцессную "
+                    "блокировку. Аренда не выдаётся, чтобы не выдать "
+                    "локальную сериализацию за владение общим профилем.")
+            handle = self._backend.create(MUTEX_NAME)
+            if handle is None:
+                raise HeadlessError(
+                    "не удалось создать мьютекс профиля SimInTech: "
+                    "система не дала дескриптор")
+            result = int(self._backend.wait(handle, self._wait_timeout_ms))
+            if result == WAIT_OBJECT_0:
+                pass
+            elif result == WAIT_ABANDONED:
+                warnings.append(
+                    "WAIT_ABANDONED: прежний держатель замка профиля "
+                    "завершился аварийно; замок взят, состояние прежнего "
+                    "владельца не подтверждено")
+            elif result == WAIT_TIMEOUT:
+                self._backend.close(handle)
+                handle = None
+                raise self._remote_busy_error()
+            else:
+                self._backend.close(handle)
+                handle = None
+                raise OwnershipUnknownError(
+                    f"WaitForSingleObject вернул {result:#x}: владение "
+                    f"замком профиля не подтверждено")
             self._handle = handle
             self._owner_thread = tid
             self._acquired = True
@@ -531,9 +536,8 @@ class ProfileMutex:
                 "Windows отпускает мьютекс только из потока-владельца. "
                 "Замок и файлы владельца сохранены, состояние не сброшено.")
         if not cleanup_confirmed:
-            self._diagnostic_error = (
+            self._mark_unconfirmed(
                 cleanup_error or "очистка не подтверждена")
-            self._write_diagnostic_files(cleanup_status="unknown")
             raise CleanupError(
                 "Профиль остаётся заблокированным: очистка не подтверждена "
                 f"({self._diagnostic_error})")
@@ -557,10 +561,26 @@ class ProfileMutex:
         self._diagnostic_error = ""
         self._remove_own_files()
 
+    def _mark_unconfirmed(self, error: str) -> None:
+        """Оставить замок удержанным с диагностическим состоянием."""
+        self._diagnostic_error = error
+        self._write_diagnostic_files(cleanup_status="unknown")
+
     def __enter__(self) -> "ProfileMutex":
         return self.acquire()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if not self._acquired and self._handle is None:
+            return
+        if exc_type is not None:
+            if not self._diagnostic_error:
+                detail = f"аренда профиля завершилась исключением {exc_type.__name__}"
+                if exc is not None:
+                    detail += f": {exc}"
+                self._mark_unconfirmed(detail[:512])
+            return
+        if self._diagnostic_error:
+            return
         self.release()
 
 
@@ -641,4 +661,4 @@ class ProfileLease:
         return self.acquire()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.release()
+        self._mutex.__exit__(exc_type, exc, tb)
