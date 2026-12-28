@@ -78,6 +78,7 @@
 | `com-shutdown-on-last-release-is-not-a-mechanism` | live-verified | live-com | 2.26.6.23 | 2026-10-02 | - |
 | `com-createobject-attaches-to-manual-instance` | live-verified | live-com | 2.26.6.23 | 2026-10-02 | - |
 | `com-session-ownership-and-managed-shutdown` | live-verified | live-com | 2.26.6.23 | 2026-10-02 | `tests/integration/test_lifecycle.py::test_connect_disconnect` (live) |
+| `com-profile-lease-and-identity-shutdown` | code-confirmed | source-code | - | - | `tests/unit/test_com_client.py::test_connect_path_only_identity_is_not_ownership_proof` (unit-fake), `tests/unit/test_com_client.py::test_identity_missing_field_is_unknown_not_gone` (unit-fake), `tests/unit/test_com_client.py::test_connect_busy_profile_refused_before_create_object` (unit-fake), `tests/unit/test_com_client.py::test_connect_server_without_pid_keeps_lease_blocked` (unit-fake), `tests/unit/test_com_client.py::test_shutdown_does_not_touch_reused_pid` (unit-fake), `tests/unit/test_headless_process.py::test_process_identity_matches_and_detects_pid_reuse` (unit-fake) |
 | `job-object-reaps-owned-process-on-owner-death` | live-verified | live-com | 2.26.6.23 | 2026-10-02 | - |
 | `mstarter-macros-runs-macro-in-a-new-instance` | live-verified | controlled-experiment | 2.26.6.23 | 2026-10-06 | `tests/unit/test_cli_runner.py::test_run_macro_via_starter_builds_vendor_command` (unit-pure) |
 | `projmacros-does-not-run-macro-and-keeps-process-alive` | live-verified | controlled-experiment | 2.26.6.23 | 2026-10-06 | - |

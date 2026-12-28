@@ -1,7 +1,10 @@
 """Тела трёх операций языкового слоя — чистые строки без COM."""
 
+import ast
 import os
 import sys
+
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
@@ -80,3 +83,80 @@ def test_import_body_does_not_reinit_lang_blocks():
     body = build_import_model_text_body('block0: (type = "Ступенька")')
 
     assert "reinitlangblock" not in body
+
+
+def test_export_body_accepts_explicit_project_context():
+    """Явный project_id заменяет getcurrentprojectid без смены формата."""
+    body = build_export_model_text_body(
+        r"C:\out\model.txt", project_id=42)
+
+    assert body == 'savemodeltofile(42, "C:/out/model.txt");'
+    assert "getcurrentprojectid" not in body
+
+
+def test_import_body_accepts_explicit_project_context():
+    body = build_import_model_text_body(
+        'block0: (type = "Ступенька")', project_id=42)
+
+    assert "createmodel(42, model);" in body
+    assert "getcurrentprojectid" not in body
+
+
+def test_inject_body_accepts_explicit_container_context():
+    """Третий аргумент createprimitiv - явный контейнер из справки языка."""
+    body = build_inject_submodel_script_body(
+        "x = 1;", submodel_code=102, container_id=77)
+
+    assert "createprimitiv(102," in body
+    assert "], 77);" in body
+    assert "getcurrentcontainer" not in body
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "42", 1.5])
+def test_generators_reject_invalid_context_ids(bad):
+    """Контекстный идентификатор обязан быть положительным целым."""
+    with pytest.raises(ValueError):
+        build_export_model_text_body("out.txt", project_id=bad)
+    with pytest.raises(ValueError):
+        build_import_model_text_body("block0: (type = \"K\")", project_id=bad)
+    with pytest.raises(ValueError):
+        build_inject_submodel_script_body("x = 1;", container_id=bad)
+
+
+@pytest.mark.parametrize("bad_path", [
+    r'C:\out\bad"name.txt',
+    "C:/out/bad\nname.txt",
+    "C:/out/bad\rname.txt",
+])
+def test_export_body_rejects_unsafe_path_characters(bad_path):
+    with pytest.raises(ValueError):
+        build_export_model_text_body(bad_path)
+
+
+def test_pure_modules_do_not_pull_com_or_core():
+    """model_operations, script_probe и topology остаются чистыми от COM."""
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    names = [
+        os.path.join(root, "simintech_api", "model_operations.py"),
+        os.path.join(root, "simintech_api", "script_probe.py"),
+        os.path.join(root, "simintech_api", "topology.py"),
+    ]
+    forbidden = ("comtypes", "fastmcp", "mcp", "simintech_mcp")
+    for path in names:
+        with open(path, encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                modules = (["." * node.level + (node.module or "")]
+                           + [f"{'.' * node.level}{node.module or ''}."
+                              f"{alias.name}" for alias in node.names])
+            else:
+                continue
+            for module in modules:
+                top = module.split(".")[0]
+                assert top not in forbidden, (path, module)
+                assert "core" not in module, (path, module)
+                assert "com_client" not in module, (path, module)
+                assert "COMClient" not in module, (path, module)

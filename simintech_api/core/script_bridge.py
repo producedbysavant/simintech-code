@@ -83,7 +83,16 @@ class ScriptBridge:
     Принимает пару «клиент + идентификатор проекта», как `Simulation`: у обоих
     объекты адресуются парой, а не ссылкой на `Project`, и это освобождает мост
     от владения проектом — он не открывает и не закрывает его.
+
+    Мост работает только с переданным клиентом и не создаёт COM сам: ни
+    `COMClient`, ни `comtypes` внутри него не импортируются и не
+    вызываются. Создание и закрытие клиента - забота вызывающего.
     """
+
+    #: Предел чтения файла результата в байтах. Результат читается сырым
+    #: текстом и разбирается целиком; превышение предела - явный отказ, а не
+    #: усечённый результат, который выглядел бы как полный.
+    MAX_RESULT_BYTES = 64 * 1024 * 1024
 
     #: Сколько ждать роста модельного времени, прежде чем признать, что расчёт
     #: не пошёл. Шаг на модели из демо занимает доли секунды; запас нужен на
@@ -688,7 +697,8 @@ class ScriptBridge:
                 "выполнения прерывает скрипт молча, поэтому причину придётся "
                 "искать по телу пробы.")
         try:
-            return result_path.read_text(encoding="utf-8")
+            with result_path.open("rb") as stream:
+                data = stream.read(self.MAX_RESULT_BYTES + 1)
         except PermissionError as exc:
             # Обрыв тела оставляет файл запертым в mmain: `freeobject` не
             # исполнен, ручка открыта без разделения, и снаружи файл не
@@ -704,6 +714,18 @@ class ScriptBridge:
                 "тела (`freeobject` не исполнен). Строки недоступны до выхода "
                 "mmain; перед повторным запуском проверьте состояние проекта."
             ) from exc
+        except OSError as exc:
+            raise ScriptBridgeError(
+                f"файл результата не читается: {result_path} ({exc}). "
+                "Данные результата недоступны, а подменять их пустым "
+                "текстом нельзя.") from exc
+        if len(data) > self.MAX_RESULT_BYTES:
+            raise ScriptBridgeError(
+                f"файл результата превышает предел {self.MAX_RESULT_BYTES} "
+                f"байт: {result_path}. Ограниченное чтение не выдаёт "
+                "усечённый результат за полный.")
+        try:
+            return data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ScriptBridgeError(
                 f"файл результата не читается как UTF-8: {exc}. Скрипт пишет "
@@ -882,9 +904,11 @@ class ScriptBridge:
         скрипт не собрался (живой замер 2026-09-29) — это тот же ответ.
         """
         try:
-            text = result_path.read_text(encoding="utf-8", errors="replace")
+            with result_path.open("rb") as stream:
+                data = stream.read(self.MAX_RESULT_BYTES)
         except OSError:
             return False
+        text = data.decode("utf-8", errors="replace")
         lines = text.splitlines()
         begins = [index for index, line in enumerate(lines)
                   if line == PAGE_BEGIN_MARKER]

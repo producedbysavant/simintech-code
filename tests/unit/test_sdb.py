@@ -1,13 +1,25 @@
 """Тесты разбора базы сигналов SimInTech (без COM)."""
 
+import hashlib
+import io
+import json
 import os
 import sys
 import textwrap
+import time
+import zlib
+from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 import pytest  # noqa: E402
 
+from simintech_api.headless import (  # noqa: E402
+    ExecutionLimits,
+    HeadlessConfig,
+    WorkspacePolicy,
+)
+from simintech_api.headless import profile as profile_mod  # noqa: E402
 from simintech_api.sdb import (  # noqa: E402
     SignalDatabase,
     export_db_via_macro,
@@ -47,7 +59,7 @@ SDB_XML = textwrap.dedent("""\
 
 
 # Та же структура, но значения в одинарных кавычках: так выглядят поставляемые
-# каталоги оборудования. Раньше такой файл не разбирался вовсе — `int('0')`
+# каталоги оборудования. Раньше такой файл не разбирался вовсе - `int('0')`
 # получал строку вместе с кавычками и падал.
 SDB_XML_SINGLE_QUOTES = textwrap.dedent("""\
     <?xml version="1.0" encoding="utf-8"?>
@@ -145,7 +157,7 @@ def test_from_xml_loads_categories_and_signals(tmp_path):
 
 
 def test_full_signal_name_is_group_underscore_name(tmp_path):
-    """Полное имя сигнала — <группа>_<сигнал>, как его адресует SimInTech."""
+    """Полное имя сигнала - <группа>_<сигнал>, как его адресует SimInTech."""
     info = SignalDatabase.from_xml(_write(tmp_path)).get_signal_info("Регулятор_Kp")
 
     assert info is not None
@@ -169,7 +181,7 @@ def test_signals_are_indexed_by_composite_key(tmp_path):
 
 
 def test_signal_template_is_not_a_signal(tmp_path):
-    """`<signalstemplate>` — прототип категории, а не её сигналы.
+    """`<signalstemplate>` - прототип категории, а не её сигналы.
 
     В поставке каждый сигнал группы повторяет шаблон (то же имя, то же
     значение), поэтому разбор шаблона как сигналов удвоил бы счёт и добавил бы
@@ -188,7 +200,7 @@ def test_signal_template_is_not_a_signal(tmp_path):
 
 
 def test_category_template_exposes_prototype(tmp_path):
-    """Шаблон доступен отдельно — с именами, значениями и типом."""
+    """Шаблон доступен отдельно - с именами, значениями и типом."""
     path = tmp_path / "signals.xml"
     path.write_text(SDB_XML_WITH_TEMPLATE, encoding="utf-8")
 
@@ -204,14 +216,14 @@ def test_category_template_exposes_prototype(tmp_path):
 
 
 def test_category_without_template_parses(tmp_path):
-    """Отсутствие `<signalstemplate>` — обычное состояние, а не ошибка."""
+    """Отсутствие `<signalstemplate>` - обычное состояние, а не ошибка."""
     db = SignalDatabase.from_xml(_write(tmp_path))
 
     assert [c["template_signal_count"] for c in db.list_categories()] == [0]
     assert db.category_template("Управление") == []
 
 
-#: Каталоги оборудования поставки — по ним проверяется разбор на настоящих
+#: Каталоги оборудования поставки - по ним проверяется разбор на настоящих
 #: файлах. Рукописная фикстура один раз уже скрыла падение `sdb.py`, поэтому
 #: счёт сверяется там, где поставка есть. Каталог можно задать переменной
 #: `SIMINTECH_BIN`; без него проверка пропускается (в CI поставки нет).
@@ -318,58 +330,441 @@ def test_external_entity_is_rejected(tmp_path):
 
 
 def test_normal_document_still_parses(tmp_path):
-    """Защита не ломает обычные выгрузки SimInTech — в них нет DOCTYPE."""
+    """Защита не ломает обычные выгрузки SimInTech - в них нет DOCTYPE."""
     db = SignalDatabase.from_xml(_write(tmp_path))
 
     assert db.is_loaded is True
 
 
-# ─── Экспорт БД через макрос ──────────────────────────────────────
+# ─── Экспорт БД через headless-исполнитель ───────────────────────
 
 
-class _FakeCLIResult:
-    def __init__(self, success: bool, message: str = "ок"):
-        self.success = success
-        self.message = message
+def _binary_prt() -> bytes:
+    """Минимальный двоичный .prt (zlib-поток с шапкой и XML проекта)."""
+    header = bytearray(135)
+    header[0:4] = (135).to_bytes(4, "little")
+    header[5] = 0
+    header[6:8] = b"\x01\x01"
+    header[8] = 1
+    return zlib.compress(
+        bytes(header) + b"<Header><project><page/></project></Header>", 9)
 
 
-def _install_fake_cli(monkeypatch, success: bool, calls: dict):
-    """Подменить CLIAdapter в `cli_runner` — оттуда его берёт экспорт."""
-    import simintech_api.cli_runner as cli_runner
+class FakeBackend:
+    def __init__(self):
+        self.is_supported = True
+        self.holder = None
+        self.next_handle = 100
 
-    class FakeCLIAdapter:
-        def __init__(self, mmain_path=None):
-            calls["mmain_path"] = mmain_path
+    def supported(self):
+        return self.is_supported
 
-        def run_macro(self, macro):
-            calls["macro"] = macro
-            return _FakeCLIResult(success, "ошибка макроса")
+    def create(self, name):
+        handle = self.next_handle
+        self.next_handle += 1
+        return handle
 
-    monkeypatch.setattr(cli_runner, "CLIAdapter", FakeCLIAdapter)
+    def wait(self, handle, timeout_ms):
+        if self.holder is not None:
+            return profile_mod.WAIT_TIMEOUT
+        self.holder = handle
+        return profile_mod.WAIT_OBJECT_0
+
+    def release(self, handle):
+        if self.holder == handle:
+            self.holder = None
+        return True
+
+    def close(self, handle):
+        return None
 
 
-def test_export_db_via_macro_uses_cli_runner(monkeypatch, tmp_path):
-    """Экспорт идёт через `CLIAdapter` из `cli_runner`.
+class FakeProcess:
+    def __init__(self, returncode=0):
+        self.pid = 4242
+        self.native_handle = 901
+        self.stdout = io.BytesIO(b"")
+        self.stderr = io.BytesIO(b"")
+        self.returncode = returncode
+        self.closed = False
 
-    Импорт был из `cli_adapter` — модуля с таким именем в пакете нет, поэтому
-    функция не импортировалась вообще. Импорт стоит **внутри** функции, так что
-    и `import simintech_api.sdb` проходил: поймать это мог только вызов.
-    """
-    calls: dict = {}
-    _install_fake_cli(monkeypatch, True, calls)
-    out = tmp_path / "db.xml"
+    def poll(self):
+        return self.returncode
 
-    result = export_db_via_macro("model.prt", str(out))
+    def finish(self, code):
+        self.returncode = int(code)
+
+    def terminate_suspended(self):
+        self.returncode = 1
+
+    def close(self):
+        self.closed = True
+        for stream in (self.stdout, self.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+class FakeFactory:
+    def __init__(self, process=None, *, on_spawn=None):
+        self.process = process if process is not None else FakeProcess()
+        self.on_spawn = on_spawn
+        self.calls = []
+
+    def spawn(self, request, *, suspended):
+        self.calls.append(request)
+        if self.on_spawn is not None:
+            self.on_spawn(request)
+        return self.process
+
+
+@pytest.fixture(autouse=True)
+def _reset_profile(monkeypatch):
+    monkeypatch.setattr(profile_mod, "_process_owner", None)
+    yield
+    monkeypatch.setattr(profile_mod, "_process_owner", None)
+
+
+def _config(tmp_path, factory):
+    policy = WorkspacePolicy(txn_root=str(tmp_path / "txn"))
+    limits = ExecutionLimits(
+        timeout_s=5.0, terminate_grace_s=0.05, poll_interval_s=0.001,
+        artifact_read_timeout_s=0.2, artifact_poll_interval_s=0.001)
+    return HeadlessConfig(
+        mmain_path=str(tmp_path / "mmain.exe"),
+        artifacts_dir=str(tmp_path / "artifacts"),
+        journal_root=str(tmp_path / "journal"),
+        workspace_policy=policy,
+        limits=limits,
+        env={"BASE": "1"},
+        platform="linux",
+        process_factory=factory,
+        identity_provider=lambda pid: (1000.0, "mmain.exe"),
+        group_kill=lambda pgid, sig: None,
+        group_alive=lambda pgid: False,
+        mutex_backend=FakeBackend(),
+        profile_owner_file=str(tmp_path / "owner"),
+        profile_state_file=str(tmp_path / "state.json"),
+        clock=time.monotonic,
+        sleep=time.sleep,
+        wall_clock=time.time,
+    )
+
+
+def _read_macro(request):
+    argv = list(request.argv)
+    macro_path = argv[argv.index("/macros") + 1]
+    raw = Path(macro_path).read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1251")
+    return macro_path, text
+
+
+def _write_macro_results(request, *, xml_text=SDB_XML, write_output=True,
+                         write_marker=True):
+    """Сымитировать типизированный макрос db_export по его манифесту."""
+    macro_path, macro_text = _read_macro(request)
+    workspace_root = os.path.dirname(macro_path)
+    meta_dir = os.path.join(workspace_root, "meta")
+    inputs_path = os.path.join(meta_dir, "inputs.json")
+    manifest_bytes = Path(inputs_path).read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    out_dir = os.path.join(workspace_root, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    output_path = os.path.join(out_dir, manifest["output"])
+    if write_output:
+        Path(output_path).write_text(xml_text, encoding="utf-8")
+    if write_marker:
+        marker_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        marker = os.path.join(meta_dir, "marker.txt")
+        Path(marker).write_text(
+            f"TOKEN={manifest['token']}\n"
+            f"OPID={manifest['opid']}\n"
+            "STATUS=ok\n"
+            f"PROJECT={manifest['project']}\n"
+            f"OUTPUT={manifest['output']}\n"
+            f"MANIFEST={inputs_path}\n"
+            f"SHA256={marker_sha}\n"
+            f"INPUTS_SHA256={marker_sha}\n"
+            "END_MARKER\n",
+            encoding="utf-8")
+    return macro_text, output_path
+
+
+def _make_project(tmp_path, name="model.prt"):
+    src = tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    path = src / name
+    path.write_bytes(_binary_prt())
+    return path
+
+
+def _make_pack(tmp_path, members, active="0=1"):
+    src = tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    files = []
+    for index, member in enumerate(members):
+        member_path = src / member
+        member_path.parent.mkdir(parents=True, exist_ok=True)
+        member_path.write_bytes(_binary_prt())
+        files.append(f"{index}={member}")
+    pak = src / "pack.pak"
+    pak.write_text(
+        "[Form]\nRect.L=0\n"
+        "[Common]\nRelativePath=1\n"
+        f"[Files]\nCount={len(members)}\n" + "\n".join(files) + "\n"
+        f"[Active]\n{active}\n"
+        "[TimeSync]\n0=1\n",
+        encoding="utf-8-sig")
+    return pak
+
+
+def test_export_db_prt_uses_isolated_copy_and_validates_xml(tmp_path):
+    source = _make_project(tmp_path)
+    original = source.read_bytes()
+    seen = {}
+    factory = FakeFactory(on_spawn=lambda req: seen.update(
+        macro=_write_macro_results(req)[0]))
+    out = tmp_path / "out" / "signals.xml"
+
+    result = export_db_via_macro(
+        str(source), str(out), config=_config(tmp_path, factory))
 
     assert result == str(out)
-    assert "dbexporttoxml" in calls["macro"]
-    assert "model.prt" in calls["macro"]
+    assert out.is_file()
+    assert SignalDatabase.from_xml(out).get_signal_info(
+        "Регулятор_Kp") is not None
+    macro = seen["macro"]
+    assert "openproject(" in macro
+    assert "initproject(" in macro
+    assert "dbexporttoxml(" in macro
+    assert "closeproject(" in macro
+    assert "closeapp;" in macro
+    assert str(source) not in macro
+    assert source.read_bytes() == original
+    staged_arg = factory.calls[0].argv[2]
+    assert os.path.abspath(staged_arg) != os.path.abspath(str(source))
 
 
-def test_export_db_via_macro_reports_failure(monkeypatch, tmp_path):
-    """Неудача макроса — исключение, а не путь к файлу, которого нет."""
-    calls: dict = {}
-    _install_fake_cli(monkeypatch, False, calls)
+def test_export_db_pak_selects_member_and_guards_closepack(tmp_path):
+    pack = _make_pack(tmp_path, ["one.prt"])
+    seen = {}
+    factory = FakeFactory(on_spawn=lambda req: seen.update(
+        macro=_write_macro_results(req)[0]))
+    out = tmp_path / "out" / "signals.xml"
+
+    result = export_db_via_macro(
+        str(pack), str(out), config=_config(tmp_path, factory))
+
+    assert result == str(out)
+    macro = seen["macro"]
+    assert "openpack(" in macro
+    assert "initpack(" in macro
+    assert "getpackprojectid(hl_pack, 0)" in macro
+    assert "dbexporttoxml(" in macro
+    assert "closepack(hl_pack, 0)" in macro
+    assert "closeproject(" in macro
+    assert "if hl_pack <> 0 then begin" in macro
+    assert macro.index("if hl_pack <> 0 then begin") < macro.index(
+        "closepack(hl_pack, 0)")
+    assert "closepack(-1" not in macro
+    assert str(pack) not in macro
+
+
+def test_export_db_pak_prefers_active_member(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir(parents=True)
+    (src / "inactive.prt").write_bytes(_binary_prt())
+    (src / "active.prt").write_bytes(_binary_prt())
+    pak = src / "pack.pak"
+    pak.write_text(
+        "[Form]\nRect.L=0\n[Common]\nRelativePath=1\n"
+        "[Files]\nCount=2\n0=inactive.prt\n1=active.prt\n"
+        "[Active]\n0=0\n1=1\n[TimeSync]\n0=1\n1=1\n",
+        encoding="utf-8-sig")
+    seen = {}
+    factory = FakeFactory(on_spawn=lambda req: seen.update(
+        macro=_write_macro_results(req)[0]))
+    out = tmp_path / "out" / "signals.xml"
+
+    export_db_via_macro(str(pak), str(out), config=_config(tmp_path, factory))
+
+    assert "getpackprojectid(hl_pack, 1)" in seen["macro"]
+
+
+def test_export_db_pak_without_members_refuses_before_spawn(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir(parents=True)
+    pak = src / "empty.pak"
+    pak.write_text(
+        "[Form]\nRect.L=0\n[Common]\nRelativePath=1\n"
+        "[Files]\nCount=0\n[Active]\n[TimeSync]\n",
+        encoding="utf-8-sig")
+    factory = FakeFactory()
+
+    with pytest.raises(RuntimeError, match="нет проектов|участник"):
+        export_db_via_macro(
+            str(pak), str(tmp_path / "out.xml"),
+            config=_config(tmp_path, factory))
+    assert factory.calls == []
+
+
+def test_export_db_pak_missing_member_refuses_before_spawn(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir(parents=True)
+    pak = src / "missing.pak"
+    pak.write_text(
+        "[Form]\nRect.L=0\n[Common]\nRelativePath=1\n"
+        "[Files]\nCount=1\n0=absent.prt\n[Active]\n0=1\n"
+        "[TimeSync]\n0=1\n",
+        encoding="utf-8-sig")
+    factory = FakeFactory()
+
+    with pytest.raises(RuntimeError, match="валидного участника"):
+        export_db_via_macro(
+            str(pak), str(tmp_path / "out.xml"),
+            config=_config(tmp_path, factory))
+    assert factory.calls == []
+
+
+@pytest.mark.parametrize("relative_target", ["signals.xml", "nested/signals.xml"])
+def test_export_db_refuses_target_inside_source_tree(tmp_path, relative_target):
+    source = _make_project(tmp_path)
+    out = source.parent / relative_target
+    factory = FakeFactory()
+
+    with pytest.raises(RuntimeError, match="исходн"):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert factory.calls == []
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("xml_text", [
+    "<foo/>",
+    "<Header><database/></Header>",
+    "<root><database><notcategory/></database></root>",
+    "<other><database><category><name>`X`</name></category></database></other>",
+])
+def test_export_db_rejects_wellformed_non_sdb_xml_without_publish(
+        tmp_path, xml_text):
+    source = _make_project(tmp_path)
+    out = tmp_path / "out" / "signals.xml"
+
+    def on_spawn(request, payload=xml_text):
+        _write_macro_results(request, xml_text=payload)
+
+    factory = FakeFactory(on_spawn=on_spawn)
+    with pytest.raises(RuntimeError, match="XML|database|категор"):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert not out.exists()
+
+
+def test_export_db_refuses_existing_stale_target(tmp_path):
+    source = _make_project(tmp_path)
+    out = tmp_path / "out" / "signals.xml"
+    out.parent.mkdir(parents=True)
+    out.write_text("<old/>", encoding="utf-8")
+    factory = FakeFactory()
+
+    with pytest.raises(RuntimeError, match="уже существует"):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert factory.calls == []
+    assert out.read_text(encoding="utf-8") == "<old/>"
+
+
+def test_export_db_rejects_corrupt_xml_without_returning_path(tmp_path):
+    source = _make_project(tmp_path)
+    factory = FakeFactory(on_spawn=lambda req: _write_macro_results(
+        req, xml_text="<database><broken"))
+    out = tmp_path / "out" / "signals.xml"
 
     with pytest.raises(RuntimeError):
-        export_db_via_macro("model.prt", str(tmp_path / "db.xml"))
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert not out.exists()
+
+
+def test_export_db_rejects_empty_or_missing_output(tmp_path):
+    source = _make_project(tmp_path)
+    out = tmp_path / "out" / "signals.xml"
+    factory = FakeFactory(on_spawn=lambda req: _write_macro_results(
+        req, xml_text=""))
+    with pytest.raises(RuntimeError):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert not out.exists()
+
+    factory2 = FakeFactory(on_spawn=lambda req: _write_macro_results(
+        req, write_output=False))
+    out2 = tmp_path / "out2" / "signals.xml"
+    with pytest.raises(RuntimeError):
+        export_db_via_macro(
+            str(source), str(out2), config=_config(tmp_path / "r2", factory2))
+    assert not out2.exists()
+
+
+def test_export_db_rejects_stale_output_from_macro(tmp_path):
+    source = _make_project(tmp_path)
+
+    def stale(request):
+        _macro, output_path = _write_macro_results(request)
+        old = time.time_ns() - 10_000_000_000
+        os.utime(output_path, ns=(old, old))
+
+    factory = FakeFactory(on_spawn=stale)
+    out = tmp_path / "out" / "signals.xml"
+
+    with pytest.raises(RuntimeError):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert not out.exists()
+
+
+def test_export_db_reports_process_failure(tmp_path):
+    source = _make_project(tmp_path)
+    factory = FakeFactory(
+        FakeProcess(returncode=1),
+        on_spawn=lambda req: _write_macro_results(req))
+    out = tmp_path / "out" / "signals.xml"
+
+    with pytest.raises(RuntimeError):
+        export_db_via_macro(
+            str(source), str(out), config=_config(tmp_path, factory))
+    assert not out.exists()
+
+
+def test_export_db_missing_source_is_runtime_error(tmp_path):
+    factory = FakeFactory()
+    with pytest.raises(RuntimeError, match="не найден"):
+        export_db_via_macro(
+            str(tmp_path / "absent.prt"), str(tmp_path / "db.xml"),
+            config=_config(tmp_path, factory))
+    assert factory.calls == []
+
+
+def test_sdb_namespace_xml_keeps_categories_and_export_validates(tmp_path):
+    namespaced = SDB_XML.replace(
+        "<root>", '<root xmlns="urn:simintech:sdb">')
+    direct = tmp_path / "namespaced.xml"
+    direct.write_text(namespaced, encoding="utf-8")
+    parsed = SignalDatabase.from_xml(direct)
+    assert parsed.is_loaded is True
+    assert [item.name for item in parsed.categories] == ["Управление"]
+    assert len(parsed.categories[0].groups) == 1
+    assert len(parsed.categories[0].groups[0].signals) == 2
+
+    source = _make_project(tmp_path)
+    out = tmp_path / "out" / "signals.xml"
+    factory = FakeFactory(
+        on_spawn=lambda request: _write_macro_results(
+            request, xml_text=namespaced))
+    result = export_db_via_macro(
+        str(source), str(out), config=_config(tmp_path, factory))
+    assert out.is_file()
+    assert "Управление" in Path(result).read_text(encoding="utf-8")

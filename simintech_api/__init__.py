@@ -14,17 +14,24 @@
     prj.save_xml("model.xprt")
 """
 
-from .core.com_client import COMClient, SessionOwnership
-from .core.project import Project
-from .core.page import Page
-from .core.block import Block
-from .core.port import Port
-from .core.wire import Wire
-from .core.signal import Signal
-from .core.simulation import Simulation
-from .core.script_bridge import ScriptBridge, PageRunResult
-from .core.pack import Pack
-from .core.topology import read_topology
+import importlib
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+
+if TYPE_CHECKING:
+    # Статическим анализаторам нужны явные имена; во время выполнения
+    # импорт остаётся ленивым через __getattr__ и не тянет comtypes/COM.
+    from .core.com_client import COMClient, SessionOwnership
+    from .core.project import Project
+    from .core.page import Page
+    from .core.block import Block
+    from .core.port import Port
+    from .core.wire import Wire
+    from .core.signal import Signal
+    from .core.simulation import Simulation
+    from .core.script_bridge import ScriptBridge, PageRunResult
+    from .core.pack import Pack
+    from .core.topology import read_topology
+
 from .script_probe import (
     OUTCOME_ABORTED,
     OUTCOME_MODEL_NOT_RUNNING,
@@ -53,6 +60,42 @@ from .exceptions import (
     UnsupportedBlockError,
     WireError,
 )
+
+#: COM-обёртки загружаются лениво: импорт пакета, `simintech_api.cli`,
+#: `simintech_api.catalog`, парсеры Model IR и локальная справка не должны
+#: требовать comtypes и подключать COM. Публичные имена из `__all__` остаются
+#: доступны через `__getattr__` (`from simintech_api import COMClient`).
+_LAZY_CORE: Dict[str, Tuple[str, str]] = {
+    "COMClient": (".core.com_client", "COMClient"),
+    "SessionOwnership": (".core.com_client", "SessionOwnership"),
+    "Project": (".core.project", "Project"),
+    "Page": (".core.page", "Page"),
+    "Block": (".core.block", "Block"),
+    "Port": (".core.port", "Port"),
+    "Wire": (".core.wire", "Wire"),
+    "Signal": (".core.signal", "Signal"),
+    "Simulation": (".core.simulation", "Simulation"),
+    "ScriptBridge": (".core.script_bridge", "ScriptBridge"),
+    "PageRunResult": (".core.script_bridge", "PageRunResult"),
+    "Pack": (".core.pack", "Pack"),
+    "read_topology": (".core.topology", "read_topology"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Лениво загрузить COM-обёртку по публичному имени."""
+    target = _LAZY_CORE.get(name)
+    if target is None:
+        raise AttributeError(
+            f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr = target
+    module = importlib.import_module(module_name, __name__)
+    return getattr(module, attr)
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "COMClient",

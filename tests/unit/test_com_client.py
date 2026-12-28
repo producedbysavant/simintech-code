@@ -8,16 +8,79 @@ comtypes на Linux падает при импорте (COM доступен т�
 
 import os
 import sys
+import threading
 import time
 import types
+import warnings
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 import pytest
 
+from simintech_api.core import com_client as cc
+from simintech_api.core.com_client import SessionOwnership
 from simintech_api.exceptions import (ComCallError, ComConnectionError,
                                       PackError)
+from simintech_api.headless.errors import (CleanupError, OwnershipUnknownError,
+                                           ProfileBusyError)
+from simintech_api.headless.profile import ProfileLease
 from simintech_api.model import TDataDescriptor
+
+#: Идентичность «своего» процесса по умолчанию: создан далеко в будущем
+#: относительно реальных часов, путь - штатный mmain.exe.
+FAKE_CREATED_AT = 9999999999.0
+FAKE_EXECUTABLE = r"C:\SimInTech\bin\mmain.exe"
+
+
+class FakeLease:
+    """Подменная аренда профиля: поток-владелец, busy, предупреждения."""
+
+    def __init__(self, *, warnings=(), busy=False):
+        self._warnings = tuple(warnings)
+        self.busy = busy
+        self.acquired = False
+        self.acquire_calls = 0
+        self.release_calls = []
+        self.diagnostic_error = ""
+        self._owner_thread = None
+
+    @property
+    def warnings(self):
+        return self._warnings
+
+    def acquire(self):
+        self.acquire_calls += 1
+        if self.busy:
+            raise ProfileBusyError(
+                "Профиль SimInTech занят другим клиентом (PID 4242)",
+                holder_pid=4242,
+                holder_kind="cli",
+                mutex_name="Local\\sitECRT-com-session")
+        if (self.acquired
+                and self._owner_thread != threading.get_ident()):
+            raise OwnershipUnknownError(
+                "Замок удерживается другим потоком этого процесса")
+        self.acquired = True
+        self._owner_thread = threading.get_ident()
+        return self
+
+    def release(self, *, cleanup_confirmed=True, cleanup_error=""):
+        self.release_calls.append((cleanup_confirmed, cleanup_error))
+        if (self._owner_thread is not None
+                and self._owner_thread != threading.get_ident()):
+            raise OwnershipUnknownError(
+                "Освобождение замка профиля из чужого потока запрещено")
+        if not cleanup_confirmed:
+            self.diagnostic_error = cleanup_error or "очистка не подтверждена"
+            raise CleanupError(
+                "Профиль остаётся заблокированным: "
+                + self.diagnostic_error)
+        self.acquired = False
+        self._owner_thread = None
+        return None
+
+    def is_held(self):
+        return self.acquired
 
 
 class FakeServer:
@@ -170,23 +233,35 @@ def _install_fake_comtypes(monkeypatch, fake: FakeServer):
     _model.TDataDescriptor = type("TDataDescriptor", (FakeStructure,), {})
 
 
-def _make_client(monkeypatch, fake: FakeServer):
-    from simintech_api.core import com_client as cc
+def _make_client(monkeypatch, fake: FakeServer, *, lease=None):
 
     _install_fake_comtypes(monkeypatch, fake)
     monkeypatch.setattr(sys, "platform", "win32")
-    # Job-объект (KILL_ON_JOB_CLOSE) — Win32-путь: на Linux настоящие
-    # функции недоступны, поэтому по умолчанию подменяются фейками
-    # («назначение удалось, процесс мёртв»). Тесты защиты и уборки
-    # подменяют их сами.
-    monkeypatch.setattr(cc, "assign_kill_on_close", lambda pid: (777, 0))
-    monkeypatch.setattr(cc, "close_handle", lambda handle: None)
+    # Идентичность процесса: Win32-вызов; по умолчанию «наш» процесс снят
+    # с временем создания и путём, чтобы назначение в job и завершение
+    # проходили проверку ProcessIdentity. Тесты подменяют источник сами.
+    monkeypatch.setattr(
+        cc, "process_identity",
+        lambda pid: (FAKE_CREATED_AT, FAKE_EXECUTABLE))
     monkeypatch.setattr(cc, "is_process_alive", lambda pid: False)
-    # Время создания процесса: Win32-вызов; по умолчанию его нет, и
-    # владение решается прежним критерием по снимкам. Тесты, которым нужен
-    # признак времени, подменяют функцию сами.
-    monkeypatch.setattr(cc, "process_start_time", lambda pid: None)
-    return cc.COMClient(silent_mode=True)
+    # Расширенный job_object - Win32-путь: на Linux настоящие вызовы
+    # недоступны, поэтому по умолчанию подменяются феками («назначение
+    # удалось, процесс мёртв»). Хэндл процесса изображается равным PID.
+    monkeypatch.setattr(cc.job_object, "open_process_handle",
+                        lambda pid, access: (pid, 0))
+    monkeypatch.setattr(cc.job_object, "process_identity_handle",
+                        lambda handle: cc.process_identity(handle))
+    monkeypatch.setattr(cc.job_object, "create_kill_on_close_job",
+                        lambda: (777, 0))
+    monkeypatch.setattr(cc.job_object, "assign_process_handle",
+                        lambda job, proc: (True, 0))
+    monkeypatch.setattr(cc.job_object, "close_handle", lambda handle: None)
+    monkeypatch.setattr(cc, "close_handle", lambda handle: None)
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: False)
+    if lease is None:
+        lease = FakeLease()
+    return cc.COMClient(silent_mode=True, lease=lease)
 
 
 # ─── Тесты ─────────────────────────────────────────────────────────
@@ -383,7 +458,6 @@ def test_connect_retries_snapshot_for_fresh_pid(monkeypatch):
     не попасть в первый снимок. Перепроверка не меняет критерий: отсутствие
     PID ДО подключения и присутствие ПОСЛЕ (находка ревью simintech-mcp#41).
     """
-    from simintech_api.core import com_client as cc
     from simintech_api.core.com_client import SessionOwnership
 
     fake = FakeServer()
@@ -405,12 +479,12 @@ def test_connect_existing_process_missed_by_snapshot_is_external(monkeypatch):
     не попал в снимок «до», признак OWNED сделал бы его целью kill job'а.
     Время создания отвечает на вопрос напрямую.
     """
-    from simintech_api.core import com_client as cc
     from simintech_api.core.com_client import SessionOwnership
 
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
-    monkeypatch.setattr(cc, "process_start_time", lambda pid: 0.0)
+    monkeypatch.setattr(
+        cc, "process_identity", lambda pid: (0.0, FAKE_EXECUTABLE))
 
     snapshots = [set(), {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
@@ -426,13 +500,12 @@ def test_connect_existing_process_missed_by_snapshot_is_external(monkeypatch):
 
 def test_connect_new_process_is_owned_by_creation_time(monkeypatch):
     """Процесс, созданный после начала активации, это наша сессия."""
-    from simintech_api.core import com_client as cc
     from simintech_api.core.com_client import SessionOwnership
 
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     monkeypatch.setattr(
-        cc, "process_start_time", lambda pid: time.time() + 1000.0)
+        cc, "process_identity", lambda pid: (time.time() + 1000.0, FAKE_EXECUTABLE))
 
     snapshots = [set(), {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
@@ -451,7 +524,6 @@ def test_connect_clock_tolerance_keeps_fresh_process_owned(monkeypatch):
     процесс может выглядеть на доли секунды старше. Допуск покрывает это,
     но не настолько, чтобы пропустить процесс, живший до активации.
     """
-    from simintech_api.core import com_client as cc
     from simintech_api.core.com_client import SessionOwnership
 
     class _FakeTime:
@@ -462,7 +534,8 @@ def test_connect_clock_tolerance_keeps_fresh_process_owned(monkeypatch):
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     monkeypatch.setattr(cc, "time", _FakeTime)
-    monkeypatch.setattr(cc, "process_start_time", lambda pid: 999.99)
+    monkeypatch.setattr(
+        cc, "process_identity", lambda pid: (999.99, FAKE_EXECUTABLE))
 
     snapshots = [set(), {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
@@ -472,359 +545,506 @@ def test_connect_clock_tolerance_keeps_fresh_process_owned(monkeypatch):
     assert client.ownership is SessionOwnership.OWNED
 
 
-def test_shutdown_owned_session_waits_then_kills_exact_pid(monkeypatch):
-    """Managed shutdown ждёт PID и убивает его, если он всё ещё жив.
+def _owned_client(monkeypatch, fake, *, lease=None):
+    """Клиент с OWNED-сессией PID 12345 и подменными снимками процессов."""
+    client = _make_client(monkeypatch, fake, lease=lease)
+    snapshots = [set(), {12345}]
+    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+    return client
 
-    После kill — повторная проверка (исход наблюдаем, issue #34); здесь она
-    находит процесс живым, поэтому результат вызова — False.
+
+def test_shutdown_owned_session_waits_then_terminates_owned_process(monkeypatch):
+    """Managed shutdown ждёт свой процесс и завершает его по идентичности.
+
+    После неудачных попыток исход - False, а аренда профиля остаётся
+    удержанной с диагностикой (fail-closed), а не отпускается догадкой.
     """
-    from simintech_api.core import com_client as cc
-    from simintech_api.core.com_client import SessionOwnership
 
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-
-    snapshots = [set(), {12345}]
-    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
-
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
     waited = []
     monkeypatch.setattr(
-        cc,
-        "_wait_process_gone",
-        lambda pid, timeout: waited.append((pid, timeout)) or False,
-    )
-    killed = []
+        cc, "_wait_owned_gone",
+        lambda identity, timeout: (
+            waited.append((identity.pid, timeout)) or False))
+    terminated = []
     monkeypatch.setattr(
-        cc,
-        "_kill_pids",
-        lambda pids: killed.append(list(pids)),
-    )
+        cc, "terminate_owned_process",
+        lambda pid, created, exe, timeout_s=0, exit_code=0: (
+            terminated.append((pid, created, exe, timeout_s, exit_code))
+            or False))
+    closed = []
+    monkeypatch.setattr(cc, "close_handle",
+                        lambda handle: closed.append(handle))
 
     client.connect()
     assert client.ownership is SessionOwnership.OWNED
-
     result = client.shutdown()
 
     assert result is False
     assert waited == [(12345, cc._GRACE_TIMEOUT),
                       (12345, cc._KILL_CONFIRM_TIMEOUT)]
-    assert killed == [[12345]]
+    assert terminated == [(
+        12345, FAKE_CREATED_AT, FAKE_EXECUTABLE,
+        cc._KILL_CONFIRM_TIMEOUT, 1)]
+    assert closed == [777]
     assert not client.connected
+    assert lease.acquired is True
+    assert lease.release_calls[-1][0] is False
+    assert lease.diagnostic_error
+    calls_before = len(lease.release_calls)
+    client.disconnect()
+    assert lease.acquired is True
+    assert len(lease.release_calls) == calls_before
 
 
 def test_shutdown_owned_session_does_not_kill_after_graceful_exit(monkeypatch):
-    """Если exact PID ушёл после release, fallback terminate не вызывается."""
-    from simintech_api.core import com_client as cc
-    from simintech_api.core.com_client import SessionOwnership
-
+    """Если свой процесс ушёл сам после release, terminate не вызывается."""
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-
-    snapshots = [set(), {12345}]
-    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
-    # Процесс ушёл сам после release: персональная проверка это видит.
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
     monkeypatch.setattr(cc, "is_process_alive", lambda pid: False)
-
-    killed = []
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: killed.append(list(pids)))
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
 
     client.connect()
     assert client.ownership is SessionOwnership.OWNED
 
-    client.shutdown()
+    assert client.shutdown() is True
+    assert terminated == []
+    assert lease.acquired is False
+    assert lease.release_calls == [(True, "")]
 
-    assert killed == []
+
+def test_shutdown_reports_true_when_termination_confirmed(monkeypatch):
+    """Завершение подтверждено проверкой идентичности - True и аренда снята."""
+
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    results = [False, True]
+    waited = []
+    monkeypatch.setattr(
+        cc, "_wait_owned_gone",
+        lambda identity, timeout: waited.append(identity.pid) or results.pop(0))
+    terminated = []
+    monkeypatch.setattr(
+        cc, "terminate_owned_process",
+        lambda pid, created, exe, timeout_s=0, exit_code=0: (
+            terminated.append((pid, created, exe, timeout_s, exit_code))
+            or True))
+
+    client.connect()
+    assert client.shutdown() is True
+
+    assert terminated == [(
+        12345, FAKE_CREATED_AT, FAKE_EXECUTABLE,
+        cc._KILL_CONFIRM_TIMEOUT, 1)]
+    assert waited == [12345, 12345]
+    assert lease.acquired is False
+    assert lease.release_calls == [(True, "")]
 
 
 def test_shutdown_external_session_never_kills(monkeypatch):
     """Attached/external session не завершается managed shutdown."""
-    from simintech_api.core import com_client as cc
-    from simintech_api.core.com_client import SessionOwnership
-
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-
+    lease = FakeLease()
+    client = _make_client(monkeypatch, fake, lease=lease)
     snapshots = [{12345}, {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
-
     waited = []
     monkeypatch.setattr(
-        cc,
-        "_wait_process_gone",
-        lambda pid, timeout: waited.append((pid, timeout)) or False,
-    )
-    killed = []
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: killed.append(list(pids)))
+        cc, "_wait_owned_gone",
+        lambda identity, timeout: waited.append(identity) or False)
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
 
     client.connect()
     assert client.ownership is SessionOwnership.EXTERNAL
 
-    client.shutdown()
-
+    assert client.shutdown() is True
     assert waited == []
-    assert killed == []
+    assert terminated == []
     assert not client.connected
+    assert lease.acquired is False
 
 
-def test_shutdown_unknown_session_does_not_kill_by_default(monkeypatch):
+def test_shutdown_unknown_session_gone_is_not_killed(monkeypatch):
     """UNKNOWN-сессия не даёт shutdown права завершать процесс."""
-    from simintech_api.core.com_client import SessionOwnership
-    from simintech_api.utils import processes as proc
-
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
+    lease = FakeLease()
+    client = _make_client(monkeypatch, fake, lease=lease)
     snapshots = [set(), set(), set()]
-    monkeypatch.setattr(
-        "simintech_api.core.com_client.get_mmain_pids",
-        lambda: snapshots.pop(0),
-    )
+    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
     client.connect()
     assert client.ownership is SessionOwnership.UNKNOWN
 
-    killed = []
-    monkeypatch.setattr(proc, "_pids_wmic", lambda: set())
-    monkeypatch.setattr(proc, "_pids_tasklist", lambda: set())
-    monkeypatch.setattr(proc, "_pids_powershell", lambda: set())
-    monkeypatch.setattr(
-        proc.subprocess,
-        "run",
-        lambda *a, **k: killed.append(a[0]) or None,
-    )
-
-    client.shutdown()
-    assert killed == []
-
-
-def test_shutdown_kills_explicit_pids(monkeypatch):
-    """shutdown(kill_pids=...) завершает ТОЛЬКО переданные PID'ы."""
-    from simintech_api.utils import processes as proc
-
-    fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-    client.connect()
-
-    killed = []
-    monkeypatch.setattr(proc, "_pids_wmic", lambda: set())
-    monkeypatch.setattr(proc, "_pids_tasklist", lambda: set())
-    monkeypatch.setattr(proc, "_pids_powershell", lambda: set())
-    monkeypatch.setattr(proc.subprocess, "run",
-                        lambda *a, **k: killed.append(a[0]) or None)
-    client.shutdown(kill_pids=[999, 888])
-    # Каждый PID убивается отдельным taskkill
-    assert killed
-    assert all(args and args[0] == "taskkill" for args in killed)
-    assert ["taskkill", "/F", "/PID", "999"] in killed
-    assert ["taskkill", "/F", "/PID", "888"] in killed
-
-
-def test_shutdown_reports_true_after_graceful_exit(monkeypatch):
-    """Managed shutdown: PID ушёл после release — исход True, kill не звали."""
-    from simintech_api.core import com_client as cc
-    from simintech_api.core.com_client import SessionOwnership
-
-    fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-
-    snapshots = [set(), {12345}]
-    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
-    # Процесс ушёл сам после release — kill не нужен.
-    monkeypatch.setattr(cc, "is_process_alive", lambda pid: False)
-    killed = []
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: killed.append(list(pids)))
-
-    client.connect()
-    assert client.ownership is SessionOwnership.OWNED
-
     assert client.shutdown() is True
-    assert killed == []
+    assert terminated == []
+    assert lease.acquired is False
+
+
+def test_shutdown_unknown_alive_keeps_profile_and_does_not_kill(monkeypatch):
+    """UNKNOWN с живым процессом: чужой/недоказанный не убиваем, профиль держим."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _make_client(monkeypatch, fake, lease=lease)
+    snapshots = [set(), set(), set()]
+    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+    assert client.ownership is SessionOwnership.UNKNOWN
+
+    assert client.shutdown() is False
+    assert terminated == []
+    assert lease.acquired is True
+    assert lease.release_calls[-1][0] is False
+    assert lease.diagnostic_error
     assert not client.connected
 
 
-def test_shutdown_reports_false_when_pid_survives_kill(monkeypatch):
-    """Повторная проверка после kill нашла процесс живым — исход False.
-
-    `kill_pids` глотает отказы `taskkill` намеренно (best-effort), поэтому
-    единственный честный признак исхода — собственная перепроверка живости,
-    а не допущение «процесс завершён (или завершается этой строкой)».
-    """
-    from simintech_api.core import com_client as cc
-    from simintech_api.core.com_client import SessionOwnership
-
+def test_shutdown_refuses_unproven_kill_pids(monkeypatch):
+    """Произвольный kill_pids отвергается без taskkill и без закрытия сессии."""
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
 
-    snapshots = [set(), {12345}]
-    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+    client.connect()
+    assert client.shutdown(kill_pids=[999, 888]) is False
+    assert client.shutdown(kill_pids=[999, 12345]) is False
+
+    assert terminated == []
+    assert lease.acquired is True
+    assert lease.release_calls == []
+    assert client.connected is True
+
+
+def test_shutdown_allows_own_confirmed_pid_in_kill_pids(monkeypatch):
+    """Собственный подтверждённый PID сессии в kill_pids допустим."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
     monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
     monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
-    asked = []
-    # Процесс переживает и грацию, и kill: персональная проверка всегда «жив».
-    monkeypatch.setattr(cc, "is_process_alive",
-                        lambda pid: asked.append(pid) or True)
-    killed = []
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: killed.append(list(pids)))
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+    assert client.shutdown(kill_pids=[12345]) is False
+    assert len(terminated) == 1
+    assert terminated[0][0] == 12345
+
+
+@pytest.mark.parametrize("current", [
+    (FAKE_CREATED_AT + 10.0, FAKE_EXECUTABLE),
+    (FAKE_CREATED_AT, r"C:\Other\mmain.exe"),
+], ids=["creation-time", "executable-path"])
+def test_shutdown_does_not_touch_reused_pid(monkeypatch, current):
+    """Чужой процесс с тем же PID (другая идентичность) не завершается."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
 
     client.connect()
     assert client.ownership is SessionOwnership.OWNED
+    # После connect PID занят уже другим процессом (другая идентичность).
+    monkeypatch.setattr(cc, "process_identity", lambda pid: current)
+
+    # Свой процесс уже исчез, PID занят чужим: завершения нет, а очистка
+    # собственного процесса подтверждена исчезновением его идентичности.
+    assert client.shutdown() is True
+    assert terminated == []
+    assert lease.acquired is False
+
+
+def test_shutdown_unknown_identity_does_not_kill_or_release(monkeypatch):
+    """Нечитаемая идентичность живого процесса - отказ без завершения."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
+    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+    # После connect идентичность живого процесса стала нечитаемой.
+    monkeypatch.setattr(cc, "process_identity", lambda pid: None)
+    assert client.shutdown() is False
+
+    assert terminated == []
+    assert lease.acquired is True
+    assert lease.release_calls[-1][0] is False
+    assert lease.diagnostic_error
+
+
+def test_shutdown_unproven_identity_at_connect_does_not_kill(monkeypatch):
+    """Без зафиксированной идентичности job и завершение не трогают процесс."""
+
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "process_identity", lambda pid: None)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
+    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
+    assigned = []
+    monkeypatch.setattr(cc.job_object, "assign_process_handle",
+                        lambda job, proc: assigned.append(proc) or (True, 0))
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+
+    assert client.ownership is SessionOwnership.OWNED
+    assert client.job_handle is None
+    assert client.job_error != 0
+    assert assigned == []
 
     assert client.shutdown() is False
-    assert killed == [[12345]]
-    assert asked.count(12345) >= 2, "живость переспрошена персонально после kill"
+    assert terminated == []
+    assert lease.acquired is True
 
 
-def test_shutdown_reports_true_when_kill_confirmed(monkeypatch):
-    """Kill сработал: повторная проверка не нашла PID — исход True."""
-    from simintech_api.core import com_client as cc
-    from simintech_api.core.com_client import SessionOwnership
+# ─── Аренда профиля: та же, что у headless-исполнителя ─────────────
 
+
+def test_connect_takes_profile_lease_before_create_object(monkeypatch):
+    """Аренда берётся до CreateObject: busy-профиль не создаёт COM-объект."""
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    seen = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: seen.append(("create", lease.acquired)) or fake)
+
+    client.connect()
+
+    assert seen == [("create", True)]
+    assert lease.acquire_calls == 1
+    assert client.connected
+
+
+def test_connect_busy_profile_refused_before_create_object(monkeypatch):
+    """Занятый профиль - явный ProfileBusyError до CreateObject."""
+    fake = FakeServer()
+    lease = FakeLease(busy=True)
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    with pytest.raises(ProfileBusyError) as exc:
+        client.connect()
+
+    assert created == []
+    assert exc.value.holder_pid == 4242
+    assert exc.value.holder_kind == "cli"
+    assert lease.release_calls == []
+    assert client.connected is False
+
+
+def test_connect_repeat_is_idempotent(monkeypatch):
+    """Повторный connect не перехватывает аренду и не создаёт новый объект."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    assert client.connect() is client
+    assert client.connect() is client
+
+    assert created == ["mmain.MVTU_Server"]
+    assert lease.acquire_calls == 1
+    assert lease.acquired is True
+
+
+def test_connect_again_after_confirmed_shutdown_reacquires_lease(monkeypatch):
+    """После подтверждённого shutdown аренда отпущена и берётся заново."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+
+    client.connect()
+    assert client.shutdown() is True
+    assert lease.acquired is False
 
     snapshots = [set(), {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
-    monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
-    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
-    alive = {"v": True}
-    monkeypatch.setattr(cc, "is_process_alive", lambda pid: alive["v"])
-    killed = []
-
-    def fake_kill(pids):
-        killed.append(list(pids))
-        alive["v"] = False  # taskkill /F завершает процесс
-
-    monkeypatch.setattr(cc, "_kill_pids", fake_kill)
-
     client.connect()
-    assert client.ownership is SessionOwnership.OWNED
 
-    assert client.shutdown() is True
-    assert killed == [[12345]]
+    assert lease.acquire_calls == 2
+    assert lease.acquired is True
 
 
-def test_shutdown_external_reports_true_without_targets(monkeypatch):
-    """EXTERNAL-сессия: заверять нечего — True, процесс не трогается.
-
-    «Нечего заверять» — не то же, что «завершён»: вызывающему этот True
-    не даёт права утверждать снятие чужого процесса.
-    """
-    from simintech_api.core import com_client as cc
-    from simintech_api.core.com_client import SessionOwnership
-
+def test_connect_warns_on_abandoned_profile_lease(monkeypatch):
+    """WAIT_ABANDONED от аренды доходит до вызывающего предупреждением."""
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
+    lease = FakeLease(warnings=(
+        "WAIT_ABANDONED: прежний держатель замка профиля завершился аварийно",
+    ))
+    client = _owned_client(monkeypatch, fake, lease=lease)
 
-    snapshots = [{12345}, {12345}]
-    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
-    waited = []
+    with pytest.warns(UserWarning, match="WAIT_ABANDONED"):
+        client.connect()
+
+    assert client.connected
+    assert lease.acquired is True
+
+
+def test_disconnect_release_from_foreign_thread_raises(monkeypatch):
+    """Освобождение аренды из чужого потока - OwnershipUnknownError."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    client.connect()
+
+    errors = []
+
+    def worker():
+        try:
+            client.disconnect()
+        except BaseException as exc:                          # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], OwnershipUnknownError)
+    assert lease.acquired is True
+
+
+def test_failed_connect_releases_lease_when_no_server_created(monkeypatch):
+    """Отказ CreateObject до сервера releases аренду подтверждённо."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+
+    def fail_create(progid):
+        raise RuntimeError("COM недоступен")
+
     monkeypatch.setattr(
-        cc, "_wait_process_gone",
-        lambda pid, timeout: waited.append(pid) or False)
-    killed = []
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: killed.append(list(pids)))
+        sys.modules["comtypes.client"], "CreateObject", fail_create)
 
-    client.connect()
-    assert client.ownership is SessionOwnership.EXTERNAL
+    with pytest.raises(ComConnectionError):
+        client.connect()
 
-    assert client.shutdown() is True
-    assert waited == []
-    assert killed == []
+    assert lease.acquired is False
+    assert lease.release_calls == [(True, "")]
+    assert client.connected is False
 
 
-def test_shutdown_explicit_pids_reports_true_on_confirmed_exit(monkeypatch):
-    """shutdown(kill_pids=…): исход — по повторной проверке переданных PID."""
-    from simintech_api.core import com_client as cc
-    from simintech_api.utils import processes as proc
-
+def test_disconnect_keeps_lease_while_owned_process_alive(monkeypatch):
+    """disconnect не отпускает аренду при живом OWNED-процессе."""
     fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
     client.connect()
 
-    killed = []
-    monkeypatch.setattr(proc, "_pids_wmic", lambda: set())
-    monkeypatch.setattr(proc, "_pids_tasklist", lambda: set())
-    monkeypatch.setattr(proc, "_pids_powershell", lambda: set())
-    monkeypatch.setattr(proc.subprocess, "run",
-                        lambda *a, **k: killed.append(a[0]) or None)
-    waits = []
-    monkeypatch.setattr(
-        cc, "_wait_process_gone",
-        lambda pid, timeout: waits.append(pid) or True)
+    client.disconnect()
 
-    assert client.shutdown(kill_pids=[999, 888]) is True
-    assert waits == [999, 888]
+    assert lease.acquired is True
+    assert lease.release_calls == []
+    with pytest.raises(OwnershipUnknownError):
+        client.connect()
 
 
-def test_shutdown_explicit_pids_reports_false_when_target_survives(monkeypatch):
-    """Целевой PID из kill_pids остался жив — исход False, не молчание."""
-    from simintech_api.core import com_client as cc
-    from simintech_api.utils import processes as proc
+def test_connect_joins_shared_profile_lock(monkeypatch, tmp_path):
+    """COM-клиент делит аренду профиля с headless-исполнителем."""
+    from simintech_api.headless import profile as headless_profile
+    from simintech_api.headless.profile import ProfileMutex
 
-    fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-    client.connect()
+    class FakeBackend:
+        def __init__(self):
+            self.holder = None
 
-    monkeypatch.setattr(proc, "_pids_wmic", lambda: set())
-    monkeypatch.setattr(proc, "_pids_tasklist", lambda: set())
-    monkeypatch.setattr(proc, "_pids_powershell", lambda: set())
-    monkeypatch.setattr(proc.subprocess, "run", lambda *a, **k: None)
-    waits = []
-    monkeypatch.setattr(
-        cc, "_wait_process_gone",
-        lambda pid, timeout: waits.append(pid) or False)
+        def supported(self):
+            return True
 
-    # Один PID: `all` короткозамкнут — после первого живого целевого PID
-    # исход False уже решён, проверка остальных не требуется.
-    assert client.shutdown(kill_pids=[999]) is False
-    assert waits == [999]
+        def create(self, name):
+            return 100
 
+        def wait(self, handle, timeout_ms):
+            if self.holder is None:
+                self.holder = handle
+                return headless_profile.WAIT_OBJECT_0
+            return headless_profile.WAIT_TIMEOUT
 
-def test_shutdown_does_not_trust_blind_snapshot(monkeypatch):
-    """Слепой снимок не выдаётся за «процесс завершён» (находка ревью code#54).
+        def release(self, handle):
+            if self.holder == handle:
+                self.holder = None
+            return True
 
-    Все три сканера `get_mmain_pids` обёрнуты `try/except` и при отказе
-    дают пустое множество: «процесс ушёл» стало бы неотличимо от «не
-    удалось просканировать», и исход снятия вернулся бы ложным — ровно то
-    допущение, против которого #34. Живость целевого PID проверяется
-    персонально (`is_process_alive` — один `OpenProcess`), и отказ сканеров
-    на неё не влияет.
-    """
-    from simintech_api.core import com_client as cc
+        def close(self, handle):
+            pass
 
-    fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-    client.connect()
+    monkeypatch.setattr(headless_profile, "_process_owner", None)
+    backend = FakeBackend()
+    owner_file = str(tmp_path / "sitECRT-com-session.owner")
+    state_file = str(tmp_path / "sitECRT-com-session.state.json")
+    lease1 = ProfileLease(
+        mutex=ProfileMutex(backend=backend, owner_kind="com",
+                           owner_file=owner_file, state_file=state_file))
+    client1 = _owned_client(monkeypatch, FakeServer(), lease=lease1)
+    client1.connect()
+    try:
+        assert lease1.acquired
+        # Повторный захват владельцем идемпотентен.
+        lease1.acquire()
+        assert lease1.acquired
 
-    # Сканеры «слепы»: пустой снимок при живом процессе.
-    monkeypatch.setattr(cc, "get_mmain_pids", lambda: set())
-    asked = []
-    monkeypatch.setattr(cc, "is_process_alive",
-                        lambda pid: asked.append(pid) or True)
-    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
-    killed = []
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: killed.append(list(pids)))
-
-    assert client.shutdown(kill_pids=[999]) is False
-    assert killed == [[999]]
-    assert asked == [999], "живость спрошена персонально по целевому PID"
-
-
-def test_shutdown_personal_check_confirms_exit(monkeypatch):
-    """Персональная проверка подтвердила смерть — True и при слепом снимке."""
-    from simintech_api.core import com_client as cc
-
-    fake = FakeServer()
-    client = _make_client(monkeypatch, fake)
-    client.connect()
-
-    monkeypatch.setattr(cc, "get_mmain_pids", lambda: set())
-    asked = []
-    monkeypatch.setattr(cc, "is_process_alive",
-                        lambda pid: asked.append(pid) or False)
-    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: None)
-
-    assert client.shutdown(kill_pids=[999]) is True
-    assert asked == [999]
+        lease2 = ProfileLease(
+            mutex=ProfileMutex(backend=backend, owner_kind="cli",
+                               owner_file=owner_file, state_file=state_file))
+        client2 = _make_client(monkeypatch, FakeServer(), lease=lease2)
+        created = []
+        monkeypatch.setattr(
+            sys.modules["comtypes.client"], "CreateObject",
+            lambda progid: created.append(progid) or FakeServer())
+        with pytest.raises(ProfileBusyError) as exc:
+            client2.connect()
+        assert created == []
+        assert exc.value.holder_pid == os.getpid()
+    finally:
+        if lease1.is_held():
+            try:
+                lease1.release()
+            except Exception:                                      # noqa: BLE001
+                pass
 
 
 def test_process_scanners_survive_undecodable_output(monkeypatch):
@@ -852,6 +1072,7 @@ def test_process_scanners_survive_undecodable_output(monkeypatch):
 
         class _Completed:
             stdout = text
+            returncode = 0
 
         return _Completed()
 
@@ -992,15 +1213,15 @@ def test_project_enumeration_refuses_without_out_value(monkeypatch, method, attr
 
 def test_connect_owned_assigns_kill_on_close_job(monkeypatch):
     """OWNED-сессия назначается в job сразу при connect."""
-    from simintech_api.core import com_client as cc
 
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     snapshots = [set(), {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
     assigned = []
-    monkeypatch.setattr(cc, "assign_kill_on_close",
-                        lambda pid: assigned.append(pid) or (777, 0))
+    monkeypatch.setattr(cc.job_object, "assign_process_handle",
+                        lambda job, proc: (assigned.append(proc)
+                                           or (True, 0)))
 
     client.connect()
 
@@ -1011,15 +1232,15 @@ def test_connect_owned_assigns_kill_on_close_job(monkeypatch):
 
 def test_connect_external_session_never_assigns_job(monkeypatch):
     """Чужой (EXTERNAL) процесс в job не назначается никогда."""
-    from simintech_api.core import com_client as cc
 
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     snapshots = [{12345}, {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
     assigned = []
-    monkeypatch.setattr(cc, "assign_kill_on_close",
-                        lambda pid: assigned.append(pid) or (777, 0))
+    monkeypatch.setattr(cc.job_object, "assign_process_handle",
+                        lambda job, proc: (assigned.append(proc)
+                                           or (True, 0)))
 
     client.connect()
 
@@ -1029,13 +1250,13 @@ def test_connect_external_session_never_assigns_job(monkeypatch):
 
 def test_connect_survives_job_refusal(monkeypatch):
     """Отказ назначения не является отказом сессии (работа без уборки)."""
-    from simintech_api.core import com_client as cc
 
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     snapshots = [set(), {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
-    monkeypatch.setattr(cc, "assign_kill_on_close", lambda pid: (None, 5))
+    monkeypatch.setattr(cc.job_object, "create_kill_on_close_job",
+                        lambda: (None, 5))
 
     client.connect()
 
@@ -1046,8 +1267,6 @@ def test_connect_survives_job_refusal(monkeypatch):
 
 def test_disconnect_keeps_job_while_process_alive(monkeypatch):
     """disconnect не завершает живой процесс: хэндл job'а — у клиента."""
-    from simintech_api.core import com_client as cc
-
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     snapshots = [set(), {12345}]
@@ -1066,8 +1285,6 @@ def test_disconnect_keeps_job_while_process_alive(monkeypatch):
 
 def test_disconnect_closes_job_when_process_dead(monkeypatch):
     """Мёртвый процесс: хэндл job'а закрывается (закрытие ничего не завершает)."""
-    from simintech_api.core import com_client as cc
-
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     snapshots = [set(), {12345}]
@@ -1086,14 +1303,13 @@ def test_disconnect_closes_job_when_process_dead(monkeypatch):
 
 def test_shutdown_closes_job_after_termination(monkeypatch):
     """После завершения процесса сессии хэндл job'а закрывается."""
-    from simintech_api.core import com_client as cc
-
     fake = FakeServer()
     client = _make_client(monkeypatch, fake)
     snapshots = [set(), {12345}]
     monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
     killed = []
-    monkeypatch.setattr(cc, "_kill_pids", lambda pids: killed.append(list(pids)))
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: killed.append(args))
     closed = []
     monkeypatch.setattr(cc, "close_handle",
                         lambda handle: closed.append(handle))
@@ -1105,3 +1321,177 @@ def test_shutdown_closes_job_after_termination(monkeypatch):
     assert killed == []
     assert closed == [777]
     assert client.job_handle is None
+
+
+def test_job_guard_refuses_foreign_process_with_same_pid(monkeypatch):
+    """Расширенный job_object сверяет идентичность и чужой PID не берёт."""
+
+    fake = FakeServer()
+    client = _make_client(monkeypatch, fake)
+    snapshots = [set(), {12345}]
+    monkeypatch.setattr(cc, "get_mmain_pids", lambda: snapshots.pop(0))
+    monkeypatch.setattr(
+        cc.job_object, "process_identity_handle",
+        lambda handle: (FAKE_CREATED_AT + 10.0, FAKE_EXECUTABLE))
+    assigned = []
+    monkeypatch.setattr(cc.job_object, "assign_process_handle",
+                        lambda job, proc: assigned.append(proc) or (True, 0))
+
+    client.connect()
+
+    assert client.connected
+    assert assigned == []
+    assert client.job_handle is None
+    assert client.job_error != 0
+
+
+def test_connect_path_only_identity_is_not_ownership_proof(monkeypatch):
+    """Путь mmain.exe без времени создания не доказывает тот же процесс."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(
+        cc, "process_identity", lambda pid: (None, FAKE_EXECUTABLE))
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
+    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
+    assigned = []
+    monkeypatch.setattr(cc.job_object, "assign_process_handle",
+                        lambda job, proc: assigned.append(proc) or (True, 0))
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+
+    assert client.ownership is SessionOwnership.OWNED
+    assert client.session_identity is not None
+    assert client.session_identity.created_at is None
+    assert assigned == []
+    assert client.job_handle is None
+    assert client.job_error != 0
+
+    assert client.shutdown() is False
+    assert terminated == []
+    assert lease.acquired is True
+    assert lease.release_calls[-1][0] is False
+
+
+@pytest.mark.parametrize("current", [
+    (None, FAKE_EXECUTABLE),
+    (FAKE_CREATED_AT, ""),
+], ids=["missing-creation-time", "missing-executable"])
+def test_identity_missing_field_is_unknown_not_gone(monkeypatch, current):
+    """Нечитаемое поле идентичности живого процесса - unknown, не исчезновение.
+
+    Ни отсутствие времени создания, ни отсутствие пути у текущего чтения не
+    доказывают, что свой процесс умер: disconnect не отпускает аренду, а
+    shutdown не завершает процесс и возвращает False.
+    """
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    monkeypatch.setattr(cc, "is_process_alive", lambda pid: True)
+    monkeypatch.setattr(cc, "_GRACE_TIMEOUT", 0.0)
+    monkeypatch.setattr(cc, "_KILL_CONFIRM_TIMEOUT", 0.0)
+    terminated = []
+    monkeypatch.setattr(cc, "terminate_owned_process",
+                        lambda *args, **kwargs: terminated.append(args))
+
+    client.connect()
+    # После connect текущее чтение идентичности теряет одно поле.
+    monkeypatch.setattr(cc, "process_identity", lambda pid: current)
+
+    client.disconnect()
+    assert lease.acquired is True
+    assert lease.release_calls == []
+
+    assert client.shutdown() is False
+    assert terminated == []
+    assert lease.acquired is True
+    assert lease.release_calls[-1][0] is False
+    assert lease.diagnostic_error
+
+
+@pytest.mark.parametrize("getpid", ["raises", "zero"], ids=["raises", "zero"])
+def test_connect_server_without_pid_keeps_lease_blocked(monkeypatch, getpid):
+    """Созданный сервер без PID: очистка не подтверждена, аренда не снята."""
+    fake = FakeServer()
+    lease = FakeLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    if getpid == "raises":
+        def fail_pid():
+            raise RuntimeError("GetProcessID недоступен")
+        monkeypatch.setattr(fake, "GetProcessID", fail_pid)
+    else:
+        monkeypatch.setattr(fake, "GetProcessID", lambda: 0)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    client.connect()
+
+    assert created == ["mmain.MVTU_Server"]
+    assert client.ownership is SessionOwnership.UNKNOWN
+    assert client.session_pid in (None, 0)
+    assert client._server_created is True
+
+    client.disconnect()
+    assert lease.acquired is True
+    assert lease.release_calls
+    assert all(confirmed is False
+               for confirmed, _ in lease.release_calls)
+    assert lease.diagnostic_error
+
+    assert client.shutdown() is False
+    assert lease.acquired is True
+    assert all(confirmed is False
+               for confirmed, _ in lease.release_calls)
+
+
+def test_connect_warning_as_error_releases_lease_without_server(monkeypatch):
+    """warnings-as-errors на WAIT_ABANDONED не оставляет аренду без сервера."""
+    fake = FakeServer()
+    lease = FakeLease(warnings=(
+        "WAIT_ABANDONED: прежний держатель замка профиля завершился аварийно",
+    ))
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with pytest.raises(UserWarning):
+            client.connect()
+
+    assert created == []
+    assert client.connected is False
+    assert lease.acquired is False
+    assert lease.release_calls == [(True, "")]
+
+
+def test_connect_broken_lease_warnings_releases_lease_without_server(monkeypatch):
+    """Сбой чтения warnings аренды освобождает аренду до CreateObject."""
+    class BrokenWarningsLease(FakeLease):
+        @property
+        def warnings(self):
+            raise RuntimeError("warnings недоступны")
+
+    fake = FakeServer()
+    lease = BrokenWarningsLease()
+    client = _owned_client(monkeypatch, fake, lease=lease)
+    created = []
+    monkeypatch.setattr(
+        sys.modules["comtypes.client"], "CreateObject",
+        lambda progid: created.append(progid) or fake)
+
+    with pytest.raises(RuntimeError, match="warnings"):
+        client.connect()
+
+    assert created == []
+    assert client.connected is False
+    assert lease.acquired is False
+    assert lease.release_calls == [(True, "")]

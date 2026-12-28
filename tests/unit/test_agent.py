@@ -7,7 +7,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import pytest
 
-from simintech_api.agent import SimInTechAgent, _parse_value, _split_props, _split_ref
+import simintech_api.agent as agent_module
+from simintech_api.agent import (CommandResult, SimInTechAgent, _parse_value,
+                                 _split_props, _split_ref)
 
 
 # ─── Утилиты парсинга ──────────────────────────────────────────────
@@ -411,3 +413,87 @@ def test_no_project(agent):
     r = agent.execute("add block \"Константа\" as k1")
     assert not r.ok
     assert "проекта" in r.message.lower()
+
+
+# ─── Граница COM и явный backend/executor ─────────────────────────
+
+
+def test_help_and_unknown_do_not_connect_com(monkeypatch):
+    """execute('help') и неизвестная команда не создают COMClient.
+
+    Даже при auto_connect=True клиент остаётся None: локальный разбор не
+    обращается к свойству `client` и работает без Windows/COM/comtypes.
+    """
+    created = []
+
+    class _BombClient:
+        def __init__(self, *args, **kwargs):
+            created.append((args, kwargs))
+            raise AssertionError("COMClient не должен создаваться")
+
+    monkeypatch.setattr(agent_module, "_load_com_client",
+                        lambda: _BombClient)
+    monkeypatch.setattr(agent_module, "COMClient", _BombClient,
+                        raising=False)
+
+    a = SimInTechAgent(client=None, auto_connect=True)
+
+    help_result = a.execute("help")
+    unknown_result = a.execute("фывапрокд")
+
+    assert help_result.ok
+    assert "create project" in help_result.message
+    assert not unknown_result.ok
+    assert "Не распознана" in unknown_result.message
+    assert a._client is None
+    assert created == []
+
+
+def test_non_com_backend_refuses_without_connecting(monkeypatch):
+    """Явный backend file/cli не подключает COM и отказывает COM-команде."""
+    created = []
+
+    class _BombClient:
+        def __init__(self, *args, **kwargs):
+            created.append((args, kwargs))
+            raise AssertionError("COMClient не должен создаваться")
+
+    monkeypatch.setattr(agent_module, "_load_com_client",
+                        lambda: _BombClient)
+
+    a = SimInTechAgent(client=None, auto_connect=True, backend="file")
+
+    result = a.execute('create project "Demo"')
+
+    assert not result.ok
+    assert "file" in result.message
+    assert "COM" in result.message
+    assert a._client is None
+    assert created == []
+    # Локальная справка по-прежнему доступна.
+    assert a.execute("help").ok
+
+
+def test_explicit_executor_handles_non_local_commands(monkeypatch):
+    """Явный executor получает нелокальные команды; help остаётся локальным."""
+    class _Executor:
+        def __init__(self):
+            self.commands = []
+
+        def execute(self, command):
+            self.commands.append(command)
+            return CommandResult(True, f"executor: {command}")
+
+    executor = _Executor()
+    a = SimInTechAgent(client=None, auto_connect=False, backend="file",
+                       executor=executor)
+
+    assert a.execute("help").ok
+    assert executor.commands == []
+
+    result = a.execute('create project "Demo"')
+
+    assert result.ok
+    assert result.message == 'executor: create project "Demo"'
+    assert executor.commands == ['create project "Demo"']
+    assert a._client is None

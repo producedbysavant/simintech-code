@@ -562,16 +562,35 @@ def parse_xprt_block_script(xml_text: str, block_name: str) -> Optional[str]:
 
 
 def export_xprt_text(project: "Project", suffix: str = ".xprt") -> str:
-    """Экспортировать проект в XML и вернуть текст."""
-    tmp = Path(tempfile.gettempdir()) / f"siminapi_catalog_{project.id}{suffix}"
-    try:
+    """Экспортировать проект в XML и вернуть текст.
+
+    Используется уникальный временный каталог (а не предсказуемый общий путь
+    в ``tempfile.gettempdir()``), поэтому другой локальный процесс не может
+    подменить или заранее создать файл выгрузки. Создание непустого
+    корректного XML проверяется до возврата текста.
+    """
+    if (not suffix or "/" in suffix or "\\" in suffix
+            or "." in suffix.strip(".")):
+        raise SimInTechError(
+            f"Недопустимый суффикс временной выгрузки: {suffix!r}")
+    with tempfile.TemporaryDirectory(prefix="siminapi_catalog_") as tmpdir:
+        tmp = Path(tmpdir) / f"export{suffix}"
         project.save_xml(str(tmp))
-        return decode_xprt(tmp.read_bytes())
-    finally:
+        if not tmp.is_file():
+            raise SimInTechError(
+                "Экспорт проекта не создал файл выгрузки "
+                f"'{Path(tmp).name}' в уникальном временном каталоге")
+        raw = tmp.read_bytes()
+        if not raw:
+            raise SimInTechError("Экспорт проекта создал пустую выгрузку")
+        text = decode_xprt(raw)
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            ET.fromstring(text)
+        except ET.ParseError as exc:
+            raise SimInTechError(
+                f"Выгрузка проекта не является корректным XML: {exc}"
+            ) from exc
+        return text
 
 
 def generate_catalog(client: "COMClient",
